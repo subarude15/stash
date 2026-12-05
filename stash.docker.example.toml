@@ -1,0 +1,26 @@
+# Copy to stash.toml (git-ignored) alongside compose.yaml and adjust roots/excludes.
+# Roots are read-only (:ro in compose.yaml) and configured ONLY here on the server.
+
+data_dir = "/data"
+cache_dir = "/data/cache"
+scan_interval_seconds = 0   # 0 disables periodic background scans; use manual Rescan or set e.g. 21600 (6h)
+preview_workers = 2         # 2 fits dual-core NAS CPUs (e.g. DS723+ Ryzen R1600)
+exclude = [
+  "@eaDir",
+  "#recycle",
+  "#snapshot",
+  ".git",
+  "node_modules",
+  "__MACOSX",
+  ".DS_Store",
+  "._*",
+  "Thumbs.db",
+  "desktop.ini",
+  "*~lock~",
+]
+
+[[roots]]
+name = "Library"
+path = "/library"
+display_path = "NAS/Library"
+is_fixture = false

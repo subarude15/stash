@@ -1,0 +1,29 @@
+services:
+  stash:
+    build: .
+    container_name: stash
+    restart: unless-stopped
+    # Set PUID/PGID in .env (from `id -u` / `id -g` on your NAS) so read-only share mounts are readable.
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 2g
+    environment:
+      STASH_CONFIG: /config/stash.toml
+      STASH_HOST: 0.0.0.0
+      STASH_PORT: 8000
+    ports:
+      # Localhost-only by default (ideal when Cloudflare Tunnel runs on the host).
+      # Set STASH_BIND=0.0.0.0 in .env only if you want direct LAN access without internet.
+      - "${STASH_BIND:-127.0.0.1}:8000:8000"
+    volumes:
+      # Keep /data on local NAS storage (never on an SMB/NFS network share).
+      - ./data:/data:rw
+      - ./stash.toml:/config/stash.toml:ro
+      # Read-only library mount(s). Replace the host path in an untracked override or local copy:
+      - "${STASH_LIBRARY_PATH:-./dev-library}:/library:ro"

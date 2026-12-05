@@ -527,4 +527,8 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
 
 def main() -> None:
     import uvicorn
-    uvicorn.run(create_app(), host="127.0.0.1", port=8000)
+    uvicorn.run(
+        create_app(),
+        host=os.environ.get("STASH_HOST", "127.0.0.1"),
+        port=int(os.environ.get("STASH_PORT", "8000")),
+    )

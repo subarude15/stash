@@ -2,7 +2,7 @@
 
 Canonical record of requirements, architecture, decisions, milestones and acceptance criteria. Keep it current. Rules for agents live in [AGENTS.md](AGENTS.md).
 
-**Status:** Phase 2c (Previews) implemented and verified on synthetic fixtures (2026-12-04); real-sample check awaits user-approved NAS files. Next: Phase 3 (Deploy).
+**Status:** Phase 2c (Previews) & Phase 3 (Docker deploy config) complete and verified on synthetic fixtures (2026-12-04). Next: deploy to DS723+ (upon approval), real-sample spot-check, then Phase 4.
 
 ## 1. Product
 
@@ -128,7 +128,7 @@ Thumbnails are WebP in two sizes: about 480 px for the grid and about 1600 px fo
 - Roots come from server config only. Downloads resolve item id → `realpath(root/rel_path)` → must sit under `realpath(root)` and must not be a symlink → stream it with `attachment`, `nosniff` and `CSP: sandbox`.
 - Source files are opened `rb` only. The scanner tests prove it by checksumming the fixture tree before and after.
 - Untrusted parsing is isolated as described in §6. API input is validated by FastAPI/Pydantic, and SQL is parameterized only.
-- Auth (D9): no auth in local dev (bound to localhost). Remote access goes through the user's existing **Cloudflare Tunnel plus Cloudflare Access** (Google login restricted to the owner), which also provides HTTPS. Phase 3 decides two things. First, whether Stash also verifies the `Cf-Access-Jwt-Assertion` header, as defense in depth. Second, whether a LAN port is published at all; without one, LAN use also depends on the internet. Two side effects to note: Cloudflare's edge sees decrypted traffic (previews and downloads), and Cloudflare limits request bodies to 100 MB (relevant to Phase 4 intake uploads).
+- Auth (D9): no auth in local dev (bound to localhost). Remote access goes through the user's existing **Cloudflare Tunnel plus Cloudflare Access** (Google login restricted to the owner), which also provides HTTPS. Phase 3 sets `compose.yaml` to bind `${STASH_BIND:-127.0.0.1}:8000:8000` by default (`read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `mem_limit: 2g`, `:ro` library mounts) and delegates auth to Cloudflare Access without duplicating JWT verification in-app (set `STASH_BIND=0.0.0.0` only if offline LAN access is explicitly desired). Two side effects to note: Cloudflare's edge sees decrypted traffic (previews and downloads), and Cloudflare limits request bodies to 100 MB (relevant to remote `POST /api/restore/db` and Phase 4 intake uploads).
 - No telemetry and no external calls. AI (Phase 4) is off by default, local-first, uses validated structured output, and stores results as suggestions only.
 
 ## 9. NAS discovery
@@ -156,7 +156,7 @@ The audit decides preview priorities, rule-based classification keywords, pack p
 | **2a Organize** | `groups` (collections, projects with status and roles, packs); bulk add/edit; deterministic rules (extension → kind/apps, folder and filename keywords → kind/tags as suggestions) | Grouping persists; bulk flows verified |
 | **2b Integrity** | Background hashing, duplicates filter, move reconciliation and possible-move prompts, safety valve, "forget" action, download, copy path, SQLite backup (`Connection.backup`) / validated restore, JSON metadata export | Acceptance items ② pass |
 | **2c Previews** | pypdfium2 (`pypdfium2>=4.30`), Procreate/brushset, Affinity (`.af`/`.afdesign`/`.afphoto`/`.afpub`), PSD/PSDT, fonts (`ttf`/`otf`/`woff`), ZIP cover + central-directory listing; **synthetic tests pass**; needs check on 1–2 user-approved real samples per format | Per-format pass/fail recorded on real NAS samples |
-| **3 Deploy** | Dockerfile (multi-stage: node build → python slim), `compose.yaml` with `:ro` library mounts, `/data` volume, non-root UID with read-only library access, memory limit, healthcheck, auth + HTTPS via your existing remote access, backup/recovery docs | Running on the NAS **only after approval**; resource use measured |
+| **3 Deploy** | Dockerfile (multi-stage: node build → python slim), `compose.yaml` with `:ro` library mounts, `/data` volume, non-root UID (`PUID`/`PGID`), `read_only` rootfs, `cap_drop: ALL`, `mem_limit: 2g`, healthcheck, localhost-first port bind behind Cloudflare Tunnel/Access, backup/recovery docs; **hardened container smoke-tested on fixture library** | Running on the DS723+ **after approval**; `free -h` & real resource use measured |
 | **4 Daily use** | Chosen one at a time from observed friction: pack auto-detection, smart collections, custom covers, writable intake (upload to a separate intake root), reusable rules, optional Ollama enrichment, preferred versions, PWA polish, iOS share-sheet export | Per item |
 
 ## 11. Critical acceptance tests
@@ -190,6 +190,7 @@ The audit decides preview priorities, rule-based classification keywords, pack p
 - D8 (approved) Host on the DS723+ in Docker with read-only library mounts. The NUC is a fallback only.
 - D9 (approved) Remote access through the existing Cloudflare Tunnel plus Access (Google, owner only). No auth system of Stash's own.
 - D10 (`pypdfium2>=4.30`, Phase 2c) Added for safe, Ghostscript-free page-1 rasterization of `.pdf` and PDF-compatible `.ai`/`.ait` files (~1,212 files in the NAS audit), bounded inside `RLIMIT_AS` (768 MB) preview workers; legacy PostScript `.ai` falls back to `none`.
+- D11 (Phase 3) `compose.yaml` binds `${STASH_BIND:-127.0.0.1}:8000:8000` by default (localhost-only for same-host `cloudflared`) with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, and `mem_limit: 2g`. Auth remains solely at Cloudflare Access (no duplicate in-app JWT verification); set `STASH_BIND=0.0.0.0` only if offline LAN access is explicitly desired.
 
 ## 13. Risks / experiments
 

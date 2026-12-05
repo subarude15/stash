@@ -1,0 +1,16 @@
+.git
+.venv
+.pytest_cache
+__pycache__
+*.pyc
+data
+dev-library
+samples
+stash.toml
+audit*.md
+inventory*
+*.db
+*.db-*
+web/node_modules
+web/dist
+web/tsconfig.tsbuildinfo

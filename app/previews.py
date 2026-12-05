@@ -356,25 +356,41 @@ def generate_pending_previews(
         return stats
 
     mp_ctx = multiprocessing.get_context("spawn")
-    pool = ProcessPoolExecutor(max_workers=max(1, workers), mp_context=mp_ctx, initializer=_worker_init)
+    max_w = max(1, workers)
+    pool = ProcessPoolExecutor(max_workers=max_w, mp_context=mp_ctx, initializer=_worker_init)
+
+    def _record(item_id: str, status: str, w: int | None = None, h: int | None = None) -> None:
+        conn.execute("UPDATE items SET preview = ?, preview_w = ?, preview_h = ? WHERE id = ?", (status, w, h, item_id))
+        stats[status] += 1
+
+    since_commit = 0
     try:
-        for item_id, ext, src_path, s_dest, l_dest in jobs:
-            try:
-                fut = pool.submit(_render_preview_worker, src_path, ext, str(s_dest), str(l_dest))
-                status, w, h = fut.result(timeout=PER_FILE_TIMEOUT)
-                conn.execute(
-                    "UPDATE items SET preview = ?, preview_w = ?, preview_h = ? WHERE id = ?",
-                    (status, w, h, item_id),
-                )
-                stats[status] += 1
-            except BrokenProcessPool:
-                conn.execute("UPDATE items SET preview = 'failed', preview_w = NULL, preview_h = NULL WHERE id = ?", (item_id,))
-                stats["failed"] += 1
-                pool.shutdown(wait=False, cancel_futures=True)
-                pool = ProcessPoolExecutor(max_workers=max(1, workers), mp_context=mp_ctx, initializer=_worker_init)
-            except (FutureTimeout, Exception):
-                conn.execute("UPDATE items SET preview = 'failed', preview_w = NULL, preview_h = NULL WHERE id = ?", (item_id,))
-                stats["failed"] += 1
+        for i in range(0, len(jobs), max_w):
+            chunk = jobs[i : i + max_w]
+            futs = [(job, pool.submit(_render_preview_worker, job[2], job[1], str(job[3]), str(job[4]))) for job in chunk]
+            for idx, (job, fut) in enumerate(futs):
+                try:
+                    _record(job[0], *fut.result(timeout=PER_FILE_TIMEOUT))
+                except BrokenProcessPool:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    pool = ProcessPoolExecutor(max_workers=max_w, mp_context=mp_ctx, initializer=_worker_init)
+                    for rem in chunk[idx:]:
+                        try:
+                            rfut = pool.submit(_render_preview_worker, rem[2], rem[1], str(rem[3]), str(rem[4]))
+                            _record(rem[0], *rfut.result(timeout=PER_FILE_TIMEOUT))
+                        except BrokenProcessPool:
+                            _record(rem[0], "failed")
+                            pool.shutdown(wait=False, cancel_futures=True)
+                            pool = ProcessPoolExecutor(max_workers=max_w, mp_context=mp_ctx, initializer=_worker_init)
+                        except (FutureTimeout, Exception):
+                            _record(rem[0], "failed")
+                    break
+                except (FutureTimeout, Exception):
+                    _record(job[0], "failed")
+            since_commit += len(chunk)
+            if since_commit >= 25:
+                conn.commit()
+                since_commit = 0
         conn.commit()
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
