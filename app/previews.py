@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pypdfium2 as pdfium
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFile, ImageFont, ImageOps
 
 RASTER_EXTS = {"png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "bmp"}
 PSD_EXTS = {"psd", "psdt"}
@@ -24,8 +24,9 @@ PROCREATE_EXTS = {"procreate", "brush", "brushset"}
 ARCHIVE_EXTS = {"zip"}
 PREVIEW_EXTS = RASTER_EXTS | PSD_EXTS | PDF_EXTS | FONT_EXTS | AFFINITY_EXTS | PROCREATE_EXTS | ARCHIVE_EXTS
 
-MAX_SOURCE_BYTES = 512 * 1024 * 1024
-MAX_PIXELS = 40_000_000
+MAX_SOURCE_BYTES = 1024 * 1024 * 1024
+# Pillow raises DecompressionBombError at 2 * MAX_PIXELS (350 MP): covers real print/texture assets up to ~315 MP while rejecting 400 MP+ bombs.
+MAX_PIXELS = 175_000_000
 MAX_ZIP_MEMBERS = 1000
 MAX_ZIP_MEMBER_BYTES = 25 * 1024 * 1024
 MAX_ZIP_RATIO = 100
@@ -33,9 +34,9 @@ MAX_EMBEDDED_PNG_BYTES = 32 * 1024 * 1024
 
 SMALL_PX = 480
 LARGE_PX = 1600
-WORKER_MEM_BYTES = 768 * 1024 * 1024
-WORKER_CPU_SECONDS = 15
-PER_FILE_TIMEOUT = 25.0
+WORKER_MEM_BYTES = 1536 * 1024 * 1024
+WORKER_CPU_SECONDS = 30
+PER_FILE_TIMEOUT = 45.0
 
 AFFINITY_MAGIC = b"\x00\xffKA"
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
@@ -48,6 +49,7 @@ class NoPreviewError(Exception):
 
 def _worker_init() -> None:
     Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
     try:
         resource.setrlimit(resource.RLIMIT_CPU, (WORKER_CPU_SECONDS, WORKER_CPU_SECONDS))
     except (OSError, ValueError):
@@ -78,14 +80,17 @@ def _save_atomic_webp(im: Image.Image, dest: Path) -> None:
 
 def _write_thumbnails(img: Image.Image, small_dest: Path, large_dest: Path) -> tuple[int, int]:
     w, h = img.size
+    # Downscale in-place before mode conversion/copying to cut peak RAM on 100-315 MP canvases.
+    img.thumbnail((LARGE_PX, LARGE_PX), Image.Resampling.LANCZOS)
+    if img.mode.startswith("I;16"):
+        img = img.convert("I")
+    if img.mode == "I":
+        img = img.point(lambda v: v * (1.0 / 256.0)).convert("L")
     if img.mode not in ("RGB", "RGBA"):
         img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
 
-    large = img.copy()
-    large.thumbnail((LARGE_PX, LARGE_PX), Image.Resampling.LANCZOS)
-    _save_atomic_webp(large, large_dest)
-
-    small = large.copy()
+    _save_atomic_webp(img, large_dest)
+    small = img.copy()
     small.thumbnail((SMALL_PX, SMALL_PX), Image.Resampling.LANCZOS)
     _save_atomic_webp(small, small_dest)
     return w, h
@@ -94,14 +99,16 @@ def _write_thumbnails(img: Image.Image, small_dest: Path, large_dest: Path) -> t
 def _decode_raster_bytes(data: bytes) -> Image.Image:
     with Image.open(io.BytesIO(data)) as im:
         im.load()
-        return ImageOps.exif_transpose(im)
+        ImageOps.exif_transpose(im, in_place=True)
+        return im
 
 
 def _open_raster(src_path: str) -> Image.Image:
     with open(src_path, "rb") as fh:
         with Image.open(fh) as img:
             img.load()
-            return ImageOps.exif_transpose(img)
+            ImageOps.exif_transpose(img, in_place=True)
+            return img
 
 
 def _open_pdf_or_ai(src_path: str, ext: str) -> Image.Image:

@@ -467,6 +467,7 @@ def get_state(conn: sqlite3.Connection, scanning: bool) -> dict[str, Any]:
                 SUM(CASE WHEN favorite = 1 THEN 1 ELSE 0 END) AS favorites,
                 SUM(CASE WHEN availability = 'missing' THEN 1 ELSE 0 END) AS missing,
                 SUM(CASE WHEN availability = 'inaccessible' THEN 1 ELSE 0 END) AS inaccessible,
+                SUM(CASE WHEN availability = 'present' AND preview = 'failed' THEN 1 ELSE 0 END) AS failed_previews,
                 SUM(CASE WHEN hash IS NOT NULL AND availability = 'present' AND EXISTS (
                     SELECT 1 FROM items i2 WHERE i2.hash = items.hash AND i2.availability = 'present' AND i2.id != items.id
                 ) THEN 1 ELSE 0 END) AS duplicates

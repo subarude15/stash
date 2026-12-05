@@ -153,6 +153,7 @@ def scan_root(
     cache_dir: Path,
     workers: int = 2,
     confirm_missing: bool = False,
+    retry_failed: bool = False,
 ) -> dict[str, Any]:
     root_id = root_row["id"]
     started = time.time()
@@ -386,6 +387,11 @@ def scan_root(
             conn.execute("UPDATE items SET availability = 'missing' WHERE id = ?", (prev["id"],))
             missing_count += 1
 
+    if retry_failed:
+        conn.execute(
+            "UPDATE items SET preview = 'pending' WHERE root_id = ? AND availability = 'present' AND preview = 'failed'",
+            (root_id,),
+        )
     conn.commit()
     preview_stats = generate_pending_previews(conn, cache_dir, workers=workers, root_id=root_id)
     hashed_count = hash_missing_items(conn, root_id=root_id)
@@ -422,6 +428,7 @@ def scan_all(
     cache_dir: Path,
     workers: int = 2,
     confirm_missing_root_id: int | None = None,
+    retry_failed: bool = False,
 ) -> list[dict[str, Any]]:
     roots = conn.execute("SELECT * FROM roots ORDER BY id").fetchall()
     return [
@@ -432,6 +439,7 @@ def scan_all(
             cache_dir,
             workers=workers,
             confirm_missing=(r["id"] == confirm_missing_root_id),
+            retry_failed=retry_failed,
         )
         for r in roots
     ]

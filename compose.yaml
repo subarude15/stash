@@ -12,7 +12,7 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 2g
+    mem_limit: 3g
     environment:
       STASH_CONFIG: /config/stash.toml
       STASH_HOST: 0.0.0.0

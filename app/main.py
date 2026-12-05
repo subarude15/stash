@@ -222,7 +222,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
     db.init_db(conn)
     db.sync_roots(conn, cfg["roots"])
 
-    def run_scan_sync(confirm_missing_root_id: int | None = None) -> list[dict[str, Any]]:
+    def run_scan_sync(confirm_missing_root_id: int | None = None, retry_failed: bool = False) -> list[dict[str, Any]]:
         if not scan_lock.acquire(blocking=False):
             return []
         state["scanning"] = True
@@ -234,6 +234,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 cfg["cache_dir"],
                 workers=cfg["preview_workers"],
                 confirm_missing_root_id=confirm_missing_root_id,
+                retry_failed=retry_failed,
             )
         finally:
             scan_conn.close()
@@ -274,10 +275,10 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
             return db.get_state(conn, state["scanning"])
 
     @app.post("/api/scan", status_code=202)
-    def trigger_scan() -> dict[str, Any]:
+    def trigger_scan(retry_failed: bool = False) -> dict[str, Any]:
         if state["scanning"]:
             return {"status": "already_scanning"}
-        threading.Thread(target=run_scan_sync, daemon=True).start()
+        threading.Thread(target=run_scan_sync, kwargs={"retry_failed": retry_failed}, daemon=True).start()
         return {"status": "started"}
 
     @app.post("/api/roots/{root_id}/confirm-missing", status_code=202)

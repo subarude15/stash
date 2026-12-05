@@ -109,6 +109,7 @@ export interface AppState {
     favorites: number;
     missing: number;
     inaccessible: number;
+    failed_previews: number;
     duplicates: number;
   };
   facets: {
@@ -253,8 +254,8 @@ export async function restoreDb(file: File): Promise<{ status: string }> {
   });
 }
 
-export function triggerScan(): Promise<{ status: string }> {
-  return req("/api/scan", { method: "POST" });
+export function triggerScan(retryFailed = false): Promise<{ status: string }> {
+  return req(retryFailed ? "/api/scan?retry_failed=true" : "/api/scan", { method: "POST" });
 }
 
 export interface ZipMember {

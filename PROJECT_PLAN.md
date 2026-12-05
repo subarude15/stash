@@ -94,19 +94,19 @@ Thumbnails are WebP in two sizes: about 480 px for the grid and about 1600 px fo
 
 | Format | Approach | New dependency | Status / confidence |
 |---|---|---|---|
-| PNG, JPEG, WebP, GIF, TIFF, BMP | Pillow (`ImageOps.exif_transpose`) | Pillow | Synthetic pass (Phase 1) |
+| PNG, JPEG, WebP, GIF, TIFF, BMP | Pillow (`exif_transpose(..., in_place=True)`, `LOAD_TRUNCATED_IMAGES`, 16-bit `I;16` scaling, in-place downscale before convert) | Pillow | Real NAS pass; cap raised to 350 MP (175 MP `MAX_IMAGE_PIXELS`) for 90–315 MP print/texture scans |
 | HEIC | Not needed (`0` HEIC in NAS audit) | — | Skipped per audit |
-| SVG | Not rasterized server-side. Browser renders original in `<img>` (served with `CSP: sandbox`, capped at 5 MB) | none | Synthetic pass (Phase 1); real complex SVGs to check |
-| PDF; AI saved with PDF compatibility | `pypdfium2` page 1 (`%PDF-` check for `.ai`/`.ait`; legacy PostScript `.ai` returns `none` with no Ghostscript) | `pypdfium2>=4.30` (Phase 2c) | Synthetic pass (Phase 2c); verify on real `.pdf`/`.ai` |
-| PSD / PSDT | Pillow composite reader (needs "maximize compatibility"); add `psd-tools` only if real files fail | none | Synthetic pass (Phase 2c); verify compressed/complex real PSDs |
-| `.procreate`, `.brush` | ZIP central directory → `QuickLook/Thumbnail.png` / `.jpg` / `shape.png` / `grain.png` (in-memory, no disk extraction) | none | Synthetic pass (Phase 2c); verify on real file |
-| `.brushset` | ZIP central directory → up to 4 brush `QuickLook/Thumbnail.*` tiles on 2×2 dark contact sheet | none | Synthetic pass (Phase 2c); verify on real file |
-| `.af`, `.afphoto`, `.afdesign`, `.afpub` | `mmap` scan for largest embedded PNG (`IHDR`..`IEND`) validated by Pillow (D4; falls back to `none`) | none | Synthetic pass (Phase 2c); verify on real v2/v3 Affinity files |
-| Fonts (`ttf`, `otf`, `woff`) | Pillow FreeType `"Aa"` + alphabet + family specimen | none | Synthetic pass (Phase 2c) |
-| ZIP | Central-directory listing (`GET /api/items/{id}/members`, capped at 200 entries) + best cover/largest safe image entry | none | Synthetic pass (Phase 2c); multi-GB ZIPs exempt from whole-file size cap (central directory + 1 bounded entry only) |
+| SVG | Not rasterized server-side. Browser renders original in `<img>` (served with `CSP: sandbox`, capped at 5 MB) | none | Synthetic pass; browser rendered |
+| PDF; AI saved with PDF compatibility | `pypdfium2` page 1 (`%PDF-` check for `.ai`/`.ait`; legacy PostScript `.ai` returns `none` with no Ghostscript) | `pypdfium2>=4.30` (Phase 2c) | **Real NAS pass: 1,026/1,026 `.ai`, 186/186 `.pdf`** |
+| PSD / PSDT | Pillow composite reader (`<= 1 GB`); add `psd-tools` only if needed | none | **Real NAS: 869/883 `.psd`**; remaining `14` `.psd` were >512 MB / >80 MP / 0-byte (`3` `.psdt` non-`8BPS`) |
+| `.procreate`, `.brush` | ZIP central directory → `QuickLook/Thumbnail.png` / `.jpg` / `shape.png` / `grain.png` (in-memory, no disk extraction) | none | **Real NAS pass: 9/9 `.procreate`** |
+| `.brushset` | ZIP central directory → up to 4 brush `QuickLook/Thumbnail.*` tiles on 2×2 dark contact sheet | none | **Real NAS pass: 9/9 `.brushset`** |
+| `.af`, `.afphoto`, `.afdesign`, `.afpub` | `mmap` scan for largest embedded PNG (`IHDR`..`IEND`) validated by Pillow (D4; falls back to `none`) | none | **Real NAS pass: 17/17 `.af` (v3), 32/32 `.afdesign`** |
+| Fonts (`ttf`, `otf`, `woff`) | Pillow FreeType `"Aa"` + alphabet + family specimen | none | Real NAS pass |
+| ZIP | Central-directory listing (`GET /api/items/{id}/members`, capped at 200 entries) + best cover/largest safe image entry | none | Synthetic + container pass; multi-GB ZIPs exempt from whole-file size cap |
 | ABR, EPS, `.afbrushes`, RAR/7z, video | Placeholder. EPS/PS excluded on purpose (never execute Ghostscript/PostScript) | — | — |
 
-**Hardening:** preview workers run with `RLIMIT_AS` (768 MB, raised from 512 MB for PDFium) and `RLIMIT_CPU` (15 s), a 25 s per-file timeout, and crash-means-`failed`. Pillow `MAX_IMAGE_PIXELS` is capped at 40 MP; source files above 512 MB are skipped (except ZIP cover extraction). ZIP entries are never extracted to disk and are bounded to 1,000 scanned entries, 25 MB per image member, and a 100:1 compression ratio. One bad file marks one item `failed`, and the scan continues.
+**Hardening:** preview workers run with `RLIMIT_AS` (1,536 MB), `RLIMIT_CPU` (30 s), a 45 s per-file timeout, and crash-means-`failed`. Pillow `MAX_IMAGE_PIXELS` is set to 175 MP (raising `DecompressionBombError` at 350 MP to allow real ~315 MP canvases while blocking 400 MP+ bombs); source files above 1 GB are skipped (except ZIP cover extraction). ZIP entries are never extracted to disk and are bounded to 1,000 scanned entries, 25 MB per image member, and a 100:1 compression ratio. Failed previews can be retried via `POST /api/scan?retry_failed=true` (or UI Retry button) without affecting user metadata.
 
 ## 7. Workflows and UI
 

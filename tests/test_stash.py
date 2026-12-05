@@ -545,5 +545,75 @@ def test_phase2c_previews_and_safety(tmp_path: Path) -> None:
         assert client.get(f"/api/items/{items['layers.psd']['id']}/members").status_code == 400
 
 
+def test_high_res_tiff_16bit_truncated_jpg_and_retry_failed(tmp_path: Path) -> None:
+    import sqlite3
+
+    lib = tmp_path / "lib"
+    lib.mkdir()
+
+    # 1. 144 MP TIFF (12000x12000 > old 80 MP cutoff, < new 350 MP bomb cutoff)
+    Image.new("RGB", (12000, 12000), (40, 80, 120)).save(lib / "poster_144mp.tif", format="TIFF", compression="tiff_lzw")
+
+    # 2. 16-bit grayscale TIFF (mid-gray 32768 must not wash out to 255 white)
+    Image.new("I;16", (400, 300), 32768).save(lib / "grain_16bit.tif", format="TIFF")
+
+    # 3. Slightly truncated JPEG (missing final bytes after partial image data)
+    jbuf = io.BytesIO()
+    Image.new("RGB", (400, 300), (180, 100, 40)).save(jbuf, format="JPEG", quality=90)
+    raw_jpg = jbuf.getvalue()
+    (lib / "truncated_tail.jpg").write_bytes(raw_jpg[:-32])
+
+    cfg = _write_cfg(tmp_path, lib)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+        items = {i["rel_path"]: i for i in client.get("/api/items?limit=100").json()["items"]}
+
+        assert items["poster_144mp.tif"]["preview"] == "ok"
+        assert items["poster_144mp.tif"]["preview_w"] == 12000
+        assert items["poster_144mp.tif"]["preview_h"] == 12000
+        assert items["grain_16bit.tif"]["preview"] == "ok"
+        assert items["truncated_tail.jpg"]["preview"] == "ok"
+
+        # Check 16-bit preview is mid-gray, not washed out white
+        thumb = client.get(f"/api/items/{items['grain_16bit.tif']['id']}/thumb/s")
+        assert thumb.status_code == 200
+        with Image.open(io.BytesIO(thumb.content)) as tim:
+            px = tim.convert("RGB").getpixel((tim.width // 2, tim.height // 2))
+            assert 90 <= px[0] <= 165, f"16-bit preview washed out: {px}"
+
+        # Approve metadata on one item, simulate previous 'failed' preview, verify retry_failed recovers without overwriting metadata
+        target = items["grain_16bit.tif"]
+        client.patch(
+            "/api/items",
+            json={"ids": [target["id"]], "title": "Approved 16-bit Grain", "review": "reviewed", "add_tags": ["grain"]},
+        )
+        db_conn = sqlite3.connect(app.state.cfg["db_path"])
+        db_conn.execute("UPDATE items SET preview = 'failed' WHERE id = ?", (target["id"],))
+        db_conn.commit()
+        db_conn.close()
+
+        st = client.get("/api/state").json()
+        assert st["counts"]["failed_previews"] == 1
+
+        # Plain rescan does not touch previously failed unchanged files
+        app.state.run_scan_sync()
+        assert client.get("/api/state").json()["counts"]["failed_previews"] == 1
+
+        # Retry failed previews recovers it while preserving user-approved metadata
+        app.state.run_scan_sync(retry_failed=True)
+        assert client.get("/api/state").json()["counts"]["failed_previews"] == 0
+        after = {i["rel_path"]: i for i in client.get("/api/items?limit=100").json()["items"]}["grain_16bit.tif"]
+        assert after["preview"] == "ok"
+        assert after["title"] == "Approved 16-bit Grain"
+        assert after["review"] == "reviewed"
+        assert after["tags"] == ["grain", "texture"]
+
+        # POST /api/scan?retry_failed=true endpoint accepts query param cleanly
+        res = client.post("/api/scan?retry_failed=true")
+        assert res.status_code == 202
+
+
+
 
 
