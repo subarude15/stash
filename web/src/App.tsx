@@ -3,12 +3,16 @@ import {
   AlertTriangle,
   Check,
   CheckSquare,
+  FolderKanban,
   FolderOpen,
   Grid2x2,
   Inbox,
+  Layers,
   LayoutList,
   Lightbulb,
+  Package,
   PanelRight,
+  Plus,
   RefreshCw,
   Search,
   SlidersHorizontal,
@@ -17,24 +21,32 @@ import {
 } from "lucide-react";
 import {
   KINDS,
+  addGroupItems,
+  createGroup,
+  deleteGroup,
   fetchItems,
   fetchState,
   formatBytes,
+  patchGroup,
   patchItems,
   previewImageUrl,
+  removeGroupItems,
   triggerScan,
   type AppState,
+  type GroupType,
   type Item,
   type ItemQuery,
   type PatchPayload,
   type ViewMode,
 } from "./api.ts";
+import { GroupBanner, GroupsDirectory } from "./GroupsView.tsx";
 import { Inspector, KindGlyph } from "./Inspector.tsx";
 
 function queryFromUrl(): ItemQuery {
   const p = new URLSearchParams(window.location.search);
   const v = p.get("view");
-  const view: ViewMode = v === "inbox" || v === "ideas" || v === "favorites" ? v : "library";
+  const view: ViewMode =
+    v === "inbox" || v === "projects" || v === "packs" || v === "ideas" || v === "favorites" ? v : "library";
   return {
     view,
     q: p.get("q") ?? "",
@@ -44,6 +56,7 @@ function queryFromUrl(): ItemQuery {
     ext: p.get("ext") ?? "",
     review: p.get("review") ?? "",
     availability: p.get("availability") ?? "",
+    group_id: p.get("group") ?? "",
     sort: p.get("sort") ?? "recent",
   };
 }
@@ -58,6 +71,7 @@ function writeQueryToUrl(q: ItemQuery) {
   if (q.ext) p.set("ext", q.ext);
   if (q.review) p.set("review", q.review);
   if (q.availability) p.set("availability", q.availability);
+  if (q.group_id) p.set("group", q.group_id);
   if (q.sort !== "recent") p.set("sort", q.sort);
   const str = p.toString();
   const next = str ? `${window.location.pathname}?${str}` : window.location.pathname;
@@ -67,8 +81,9 @@ function writeQueryToUrl(q: ItemQuery) {
 const NAV_ITEMS: { id: ViewMode; label: string; icon: typeof FolderOpen }[] = [
   { id: "library", label: "Library", icon: FolderOpen },
   { id: "inbox", label: "Inbox", icon: Inbox },
+  { id: "projects", label: "Projects", icon: FolderKanban },
+  { id: "packs", label: "Packs", icon: Package },
   { id: "ideas", label: "Ideas", icon: Lightbulb },
-  { id: "favorites", label: "Favorites", icon: Star },
 ];
 
 export default function App() {
@@ -86,6 +101,8 @@ export default function App() {
   const [viewLayout, setViewLayout] = useState<"grid" | "list">("grid");
   const [thumbSize, setThumbSize] = useState(200);
   const [bulkTagInput, setBulkTagInput] = useState("");
+  const [newCollectionName, setNewCollectionName] = useState("");
+  const [showNewCollection, setShowNewCollection] = useState(false);
 
   const searchRef = useRef<HTMLInputElement>(null);
   const filterDialogRef = useRef<HTMLDialogElement>(null);
@@ -153,6 +170,72 @@ export default function App() {
       setError(e instanceof Error ? e.message : "Failed to start scan");
     }
   }, [query, loadData]);
+
+  const handleCreateGroup = useCallback(
+    async (type: GroupType, name: string, status = "") => {
+      try {
+        await createGroup({ type, name, status });
+        await loadData(query, true);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to create group");
+      }
+    },
+    [query, loadData]
+  );
+
+  const handlePatchGroup = useCallback(
+    async (groupId: string, patch: { status?: string; notes?: string }) => {
+      try {
+        await patchGroup(groupId, patch);
+        await loadData(query, true);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to update group");
+      }
+    },
+    [query, loadData]
+  );
+
+  const handleDeleteGroup = useCallback(
+    async (groupId: string) => {
+      try {
+        await deleteGroup(groupId);
+        setQuery((p) => (p.group_id === groupId ? { ...p, group_id: "" } : p));
+        await loadData(query, true);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to delete group");
+      }
+    },
+    [query, loadData]
+  );
+
+  const handleAddGroupItems = useCallback(
+    async (groupId: string, itemIds: string[], role = "") => {
+      try {
+        await addGroupItems(groupId, itemIds, role);
+        await loadData(query, true);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to add to group");
+      }
+    },
+    [query, loadData]
+  );
+
+  const handleRemoveGroupItems = useCallback(
+    async (groupId: string, itemIds: string[]) => {
+      try {
+        await removeGroupItems(groupId, itemIds);
+        await loadData(query, true);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to remove from group");
+      }
+    },
+    [query, loadData]
+  );
+
+  const openGroup = useCallback((groupId: string) => {
+    setSelectedIds([]);
+    setQuery((p) => ({ ...p, group_id: groupId }));
+  }, []);
 
   const loadMore = useCallback(async () => {
     try {
@@ -232,6 +315,7 @@ export default function App() {
       ext: "",
       review: "",
       availability: "",
+      group_id: prev.group_id,
       sort: "recent",
     }));
   }
@@ -356,22 +440,24 @@ export default function App() {
 
         <nav aria-label="Primary" className="flex-1 p-2 space-y-1 overflow-y-auto">
           {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
-            const active = query.view === id;
+            const active = query.view === id && !query.group_id;
             const count =
               id === "inbox"
                 ? appState?.counts.inbox
                 : id === "ideas"
                   ? appState?.counts.ideas
-                  : id === "favorites"
-                    ? appState?.counts.favorites
-                    : appState?.counts.total;
+                  : id === "projects"
+                    ? appState?.groups.filter((g) => g.type === "project").length
+                    : id === "packs"
+                      ? appState?.groups.filter((g) => g.type === "pack").length
+                      : appState?.counts.total;
             return (
               <button
                 key={id}
                 type="button"
                 onClick={() => {
                   setSelectedIds([]);
-                  setQuery((p) => ({ ...p, view: id }));
+                  setQuery((p) => ({ ...p, view: id, group_id: "" }));
                 }}
                 title={label}
                 aria-current={active ? "page" : undefined}
@@ -400,9 +486,94 @@ export default function App() {
             );
           })}
 
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedIds([]);
+              setQuery((p) => ({ ...p, view: "favorites", group_id: "" }));
+            }}
+            title="Favorites"
+            aria-current={query.view === "favorites" && !query.group_id ? "page" : undefined}
+            className={`w-full flex items-center justify-center lg:justify-between rounded-lg px-2.5 py-2 text-sm transition-colors ${
+              query.view === "favorites" && !query.group_id
+                ? "bg-zinc-800/90 text-zinc-100 font-medium"
+                : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900"
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <Star className={`w-4 h-4 shrink-0 ${query.view === "favorites" ? "text-amber-400" : ""}`} />
+              <span className="hidden lg:inline">Favorites</span>
+            </span>
+            <span className="hidden lg:inline text-[11px] tabular-nums text-zinc-500">
+              {appState?.counts.favorites ?? 0}
+            </span>
+          </button>
+
+          {/* Collections */}
+          <div className="hidden lg:block pt-4 px-2">
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">Collections</span>
+              <button
+                type="button"
+                onClick={() => setShowNewCollection((v) => !v)}
+                aria-label="New collection"
+                className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 hover:bg-zinc-900"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {showNewCollection && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const clean = newCollectionName.trim();
+                  if (!clean) return;
+                  setNewCollectionName("");
+                  setShowNewCollection(false);
+                  void handleCreateGroup("collection", clean);
+                }}
+                className="flex gap-1 mb-1.5"
+              >
+                <input
+                  value={newCollectionName}
+                  onChange={(e) => setNewCollectionName(e.target.value)}
+                  placeholder="Collection name..."
+                  aria-label="New collection name"
+                  autoFocus
+                  className="flex-1 min-w-0 rounded bg-zinc-900 border border-zinc-700 px-2 py-1 text-xs text-zinc-100 placeholder:text-zinc-500"
+                />
+              </form>
+            )}
+            <div className="space-y-0.5">
+              {(appState?.groups ?? [])
+                .filter((g) => g.type === "collection")
+                .map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setQuery((p) => ({ ...p, view: "library", group_id: p.group_id === c.id ? "" : c.id }))}
+                    className={`w-full flex items-center justify-between rounded px-2 py-1 text-xs transition-colors ${
+                      query.group_id === c.id
+                        ? "bg-amber-500/15 text-amber-300"
+                        : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900"
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5 truncate">
+                      <Layers className="w-3 h-3 shrink-0" />
+                      <span className="truncate">{c.name}</span>
+                    </span>
+                    <span className="text-[11px] text-zinc-500 tabular-nums">{c.item_count}</span>
+                  </button>
+                ))}
+              {(appState?.groups ?? []).filter((g) => g.type === "collection").length === 0 && !showNewCollection && (
+                <p className="text-[11px] text-zinc-600 px-2 py-0.5">Click + to create one</p>
+              )}
+            </div>
+          </div>
+
           {(appState?.facets.tags.length ?? 0) > 0 && (
-            <div className="hidden lg:block pt-5 px-2">
-              <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500 mb-2">Top tags</div>
+            <div className="hidden lg:block pt-4 px-2">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500 mb-1.5">Top tags</div>
               <div className="space-y-0.5">
                 {appState!.facets.tags.slice(0, 8).map((t) => (
                   <button
@@ -620,173 +791,200 @@ export default function App() {
           </div>
         )}
 
-        {/* Main scrollable asset grid/list */}
+        {/* Main scrollable workspace */}
         <main className="flex-1 overflow-y-auto p-3 md:p-4 pb-24 md:pb-16">
-          {loading && items.length === 0 ? (
-            <div
-              className="grid gap-3"
-              style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${thumbSize}px, 1fr))` }}
-            >
-              {Array.from({ length: 12 }).map((_, i) => (
-                <div key={i} className="rounded-lg bg-zinc-900 border border-zinc-800/80 aspect-[4/3] animate-pulse" />
-              ))}
-            </div>
-          ) : items.length === 0 ? (
-            <div className="flex flex-col items-center justify-center text-center py-20 px-4">
-              <FolderOpen className="w-10 h-10 text-zinc-600 mb-3" />
-              <p className="text-sm font-medium text-zinc-200">
-                {activeFilters.length > 0 || query.q
-                  ? "No items match the current search or filters"
-                  : query.view === "inbox"
-                    ? "Inbox is clear — everything has been reviewed"
-                    : "No cataloged items yet"}
-              </p>
-              <p className="text-xs text-zinc-500 mt-1 max-w-sm">
-                {activeFilters.length > 0 || query.q
-                  ? "Try clearing a filter or broadening your search terms."
-                  : query.view === "library"
-                    ? "Click Rescan to index your configured library folders."
-                    : "Switch back to Library to browse all indexed assets."}
-              </p>
-              {(activeFilters.length > 0 || query.q) && (
-                <button
-                  type="button"
-                  onClick={clearFilters}
-                  className="mt-4 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+          {(query.view === "projects" || query.view === "packs") && !query.group_id ? (
+            <GroupsDirectory
+              type={query.view === "projects" ? "project" : "pack"}
+              groups={appState?.groups ?? []}
+              onOpenGroup={openGroup}
+              onCreateGroup={handleCreateGroup}
+            />
+          ) : (
+            <>
+              {query.group_id && (() => {
+                const activeGroup = (appState?.groups ?? []).find((g) => g.id === query.group_id);
+                return activeGroup ? (
+                  <GroupBanner
+                    group={activeGroup}
+                    onBack={() => setQuery((p) => ({ ...p, group_id: "" }))}
+                    onUpdate={handlePatchGroup}
+                    onDelete={handleDeleteGroup}
+                  />
+                ) : null;
+              })()}
+
+              {loading && items.length === 0 ? (
+                <div
+                  className="grid grid-cols-2 md:[grid-template-columns:repeat(auto-fill,minmax(var(--thumb),1fr))] gap-2.5 md:gap-3"
+                  style={{ ["--thumb" as string]: `${Math.max(140, thumbSize)}px` }}
                 >
-                  Clear filters
-                </button>
-              )}
-            </div>
-          ) : viewLayout === "grid" ? (
-            <div
-              className="grid grid-cols-2 md:[grid-template-columns:repeat(auto-fill,minmax(var(--thumb),1fr))] gap-2.5 md:gap-3"
-              style={{ ["--thumb" as string]: `${Math.max(140, thumbSize)}px` }}
-            >
-              {items.map((item) => {
-                const selected = selectedIds.includes(item.id);
-                const imgUrl = previewImageUrl(item, "s");
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={(e) => selectTile(item.id, e.metaKey || e.ctrlKey)}
-                    className={`asset-tile group text-left rounded-lg overflow-hidden bg-zinc-900 border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
-                      selected
-                        ? "border-amber-500 ring-1 ring-amber-500"
-                        : "border-zinc-800/90 hover:border-zinc-700"
-                    }`}
-                  >
-                    <div className="relative aspect-[4/3] bg-zinc-800/55 flex items-center justify-center p-2 overflow-hidden">
-                      {imgUrl ? (
-                        <img
-                          src={imgUrl}
-                          alt={item.title}
-                          loading="lazy"
-                          className="max-w-full max-h-full object-contain"
-                        />
-                      ) : (
-                        <div className="flex flex-col items-center gap-1.5 text-zinc-400">
-                          <KindGlyph item={item} className="w-7 h-7" />
-                          <span className="text-[10px] font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-300">
-                            {item.ext || "file"}
+                  {Array.from({ length: 12 }).map((_, i) => (
+                    <div key={i} className="rounded-lg bg-zinc-900 border border-zinc-800/80 aspect-[4/3] animate-pulse" />
+                  ))}
+                </div>
+              ) : items.length === 0 ? (
+                <div className="flex flex-col items-center justify-center text-center py-20 px-4">
+                  <FolderOpen className="w-10 h-10 text-zinc-600 mb-3" />
+                  <p className="text-sm font-medium text-zinc-200">
+                    {activeFilters.length > 0 || query.q
+                      ? "No items match the current search or filters"
+                      : query.group_id
+                        ? "This group has no items yet"
+                        : query.view === "inbox"
+                          ? "Inbox is clear — everything has been reviewed"
+                          : "No cataloged items yet"}
+                  </p>
+                  <p className="text-xs text-zinc-500 mt-1 max-w-sm">
+                    {activeFilters.length > 0 || query.q
+                      ? "Try clearing a filter or broadening your search terms."
+                      : query.group_id
+                        ? "Add items from the Library using the Inspector or multi-select."
+                        : query.view === "library"
+                          ? "Click Rescan to index your configured library folders."
+                          : "Switch back to Library to browse all indexed assets."}
+                  </p>
+                  {(activeFilters.length > 0 || query.q) && (
+                    <button
+                      type="button"
+                      onClick={clearFilters}
+                      className="mt-4 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                </div>
+              ) : viewLayout === "grid" ? (
+                <div
+                  className="grid grid-cols-2 md:[grid-template-columns:repeat(auto-fill,minmax(var(--thumb),1fr))] gap-2.5 md:gap-3"
+                  style={{ ["--thumb" as string]: `${Math.max(140, thumbSize)}px` }}
+                >
+                  {items.map((item) => {
+                    const selected = selectedIds.includes(item.id);
+                    const imgUrl = previewImageUrl(item, "s");
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={(e) => selectTile(item.id, e.metaKey || e.ctrlKey)}
+                        className={`asset-tile group text-left rounded-lg overflow-hidden bg-zinc-900 border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                          selected
+                            ? "border-amber-500 ring-1 ring-amber-500"
+                            : "border-zinc-800/90 hover:border-zinc-700"
+                        }`}
+                      >
+                        <div className="relative aspect-[4/3] bg-zinc-800/55 flex items-center justify-center p-2 overflow-hidden">
+                          {imgUrl ? (
+                            <img
+                              src={imgUrl}
+                              alt={item.title}
+                              loading="lazy"
+                              className="max-w-full max-h-full object-contain"
+                            />
+                          ) : (
+                            <div className="flex flex-col items-center gap-1.5 text-zinc-400">
+                              <KindGlyph item={item} className="w-7 h-7" />
+                              <span className="text-[10px] font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-300">
+                                {item.ext || "file"}
+                              </span>
+                            </div>
+                          )}
+
+                          {(selectMode || selected) && (
+                            <span
+                              className={`absolute top-2 right-2 w-5 h-5 rounded-full flex items-center justify-center border ${
+                                selected
+                                  ? "bg-amber-500 border-amber-500 text-zinc-950"
+                                  : "bg-zinc-950/70 border-zinc-500 text-transparent"
+                              }`}
+                            >
+                              <Check className="w-3 h-3" strokeWidth={3} />
+                            </span>
+                          )}
+
+                          {item.favorite && (
+                            <Star
+                              className="w-3.5 h-3.5 text-amber-400 absolute top-2 left-2 drop-shadow"
+                              fill="currentColor"
+                            />
+                          )}
+
+                          {item.availability !== "present" && (
+                            <span className="absolute bottom-1.5 left-1.5 rounded bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-950 capitalize">
+                              {item.availability}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="px-2.5 py-2 flex items-center justify-between gap-2">
+                          <span className="truncate text-xs font-medium text-zinc-200">{item.title}</span>
+                          <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono uppercase text-zinc-400">
+                            {item.ext || item.kind}
                           </span>
                         </div>
-                      )}
-
-                      {(selectMode || selected) && (
-                        <span
-                          className={`absolute top-2 right-2 w-5 h-5 rounded-full flex items-center justify-center border ${
-                            selected
-                              ? "bg-amber-500 border-amber-500 text-zinc-950"
-                              : "bg-zinc-950/70 border-zinc-500 text-transparent"
-                          }`}
-                        >
-                          <Check className="w-3 h-3" strokeWidth={3} />
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="rounded-lg border border-zinc-800 overflow-hidden divide-y divide-zinc-800/80">
+                  {items.map((item) => {
+                    const selected = selectedIds.includes(item.id);
+                    const imgUrl = previewImageUrl(item, "s");
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={(e) => selectTile(item.id, e.metaKey || e.ctrlKey)}
+                        className={`w-full flex items-center gap-3 px-3 py-2 text-left transition-colors ${
+                          selected ? "bg-amber-500/10" : "bg-zinc-900/40 hover:bg-zinc-900"
+                        }`}
+                      >
+                        <div className="w-11 h-9 rounded bg-zinc-800/70 flex items-center justify-center shrink-0 overflow-hidden p-0.5">
+                          {imgUrl ? (
+                            <img src={imgUrl} alt="" loading="lazy" className="max-w-full max-h-full object-contain" />
+                          ) : (
+                            <KindGlyph item={item} className="w-4 h-4 text-zinc-400" />
+                          )}
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-sm font-medium text-zinc-100">{item.title}</span>
+                            {item.favorite && <Star className="w-3 h-3 text-amber-400 shrink-0" fill="currentColor" />}
+                          </div>
+                          <div className="truncate text-xs text-zinc-500">{item.rel_path}</div>
+                        </div>
+                        <div className="hidden lg:flex items-center gap-1">
+                          {item.tags.slice(0, 3).map((t) => (
+                            <span key={t} className="rounded bg-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300">
+                              {t}
+                            </span>
+                          ))}
+                        </div>
+                        <span className="text-xs text-zinc-400 capitalize w-20 text-right hidden sm:inline">
+                          {item.kind}
                         </span>
-                      )}
-
-                      {item.favorite && (
-                        <Star
-                          className="w-3.5 h-3.5 text-amber-400 absolute top-2 left-2 drop-shadow"
-                          fill="currentColor"
-                        />
-                      )}
-
-                      {item.availability !== "present" && (
-                        <span className="absolute bottom-1.5 left-1.5 rounded bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-950 capitalize">
-                          {item.availability}
+                        <span className="text-xs text-zinc-500 tabular-nums w-16 text-right">
+                          {formatBytes(item.size)}
                         </span>
-                      )}
-                    </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
-                    <div className="px-2.5 py-2 flex items-center justify-between gap-2">
-                      <span className="truncate text-xs font-medium text-zinc-200">{item.title}</span>
-                      <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono uppercase text-zinc-400">
-                        {item.ext || item.kind}
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="rounded-lg border border-zinc-800 overflow-hidden divide-y divide-zinc-800/80">
-              {items.map((item) => {
-                const selected = selectedIds.includes(item.id);
-                const imgUrl = previewImageUrl(item, "s");
-                return (
+              {items.length < total && (
+                <div className="mt-4 flex justify-center">
                   <button
-                    key={item.id}
                     type="button"
-                    onClick={(e) => selectTile(item.id, e.metaKey || e.ctrlKey)}
-                    className={`w-full flex items-center gap-3 px-3 py-2 text-left transition-colors ${
-                      selected ? "bg-amber-500/10" : "bg-zinc-900/40 hover:bg-zinc-900"
-                    }`}
+                    onClick={() => void loadMore()}
+                    className="rounded-lg border border-zinc-800 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
                   >
-                    <div className="w-11 h-9 rounded bg-zinc-800/70 flex items-center justify-center shrink-0 overflow-hidden p-0.5">
-                      {imgUrl ? (
-                        <img src={imgUrl} alt="" loading="lazy" className="max-w-full max-h-full object-contain" />
-                      ) : (
-                        <KindGlyph item={item} className="w-4 h-4 text-zinc-400" />
-                      )}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-sm font-medium text-zinc-100">{item.title}</span>
-                        {item.favorite && <Star className="w-3 h-3 text-amber-400 shrink-0" fill="currentColor" />}
-                      </div>
-                      <div className="truncate text-xs text-zinc-500">{item.rel_path}</div>
-                    </div>
-                    <div className="hidden lg:flex items-center gap-1">
-                      {item.tags.slice(0, 3).map((t) => (
-                        <span key={t} className="rounded bg-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300">
-                          {t}
-                        </span>
-                      ))}
-                    </div>
-                    <span className="text-xs text-zinc-400 capitalize w-20 text-right hidden sm:inline">
-                      {item.kind}
-                    </span>
-                    <span className="text-xs text-zinc-500 tabular-nums w-16 text-right">
-                      {formatBytes(item.size)}
-                    </span>
+                    Load more ({items.length} of {total})
                   </button>
-                );
-              })}
-            </div>
-          )}
-
-          {items.length < total && (
-            <div className="mt-4 flex justify-center">
-              <button
-                type="button"
-                onClick={() => void loadMore()}
-                className="rounded-lg border border-zinc-800 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
-              >
-                Load more ({items.length} of {total})
-              </button>
-            </div>
+                </div>
+              )}
+            </>
           )}
         </main>
       </div>
@@ -797,11 +995,15 @@ export default function App() {
           <Inspector
             item={activeItem}
             allTags={allTagNames}
+            allGroups={appState?.groups ?? []}
             onClose={() => {
               setInspectorOpen(false);
               setSelectedIds([]);
             }}
             onPatch={handlePatch}
+            onAddGroup={handleAddGroupItems}
+            onRemoveGroup={handleRemoveGroupItems}
+            onOpenGroup={(gid) => setQuery((p) => ({ ...p, view: "library", group_id: gid }))}
           />
         </div>
       )}
@@ -813,11 +1015,18 @@ export default function App() {
             <Inspector
               item={activeItem}
               allTags={allTagNames}
+              allGroups={appState?.groups ?? []}
               onClose={() => {
                 setInspectorOpen(false);
                 setSelectedIds([]);
               }}
               onPatch={handlePatch}
+              onAddGroup={handleAddGroupItems}
+              onRemoveGroup={handleRemoveGroupItems}
+              onOpenGroup={(gid) => {
+                setInspectorOpen(false);
+                setQuery((p) => ({ ...p, view: "library", group_id: gid }));
+              }}
             />
           </div>
         </div>
@@ -845,6 +1054,26 @@ export default function App() {
               </option>
             ))}
           </select>
+
+          {(appState?.groups.length ?? 0) > 0 && (
+            <select
+              aria-label="Bulk add to group"
+              defaultValue=""
+              onChange={(e) => {
+                if (!e.target.value) return;
+                void handleAddGroupItems(e.target.value, selectedIds);
+                e.target.value = "";
+              }}
+              className="rounded-md bg-zinc-950 border border-zinc-700 px-2 py-1 text-xs text-zinc-200 max-w-36"
+            >
+              <option value="">Add to group...</option>
+              {(appState?.groups ?? []).map((g) => (
+                <option key={g.id} value={g.id}>
+                  [{g.type}] {g.name}
+                </option>
+              ))}
+            </select>
+          )}
 
           <form
             onSubmit={(e) => {
@@ -906,17 +1135,17 @@ export default function App() {
         className="md:hidden fixed bottom-0 inset-x-0 z-20 flex items-center justify-around border-t border-zinc-800 bg-zinc-950/95 backdrop-blur pb-[env(safe-area-inset-bottom)]"
       >
         {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
-          const active = query.view === id;
+          const active = query.view === id && !query.group_id;
           return (
             <button
               key={id}
               type="button"
               onClick={() => {
                 setSelectedIds([]);
-                setQuery((p) => ({ ...p, view: id }));
+                setQuery((p) => ({ ...p, view: id, group_id: "" }));
               }}
               aria-current={active ? "page" : undefined}
-              className={`flex flex-col items-center justify-center min-h-[48px] px-3 py-1.5 text-[11px] ${
+              className={`flex flex-col items-center justify-center min-h-[48px] px-2.5 py-1.5 text-[11px] ${
                 active ? "text-amber-400 font-medium" : "text-zinc-400"
               }`}
             >
@@ -943,7 +1172,42 @@ export default function App() {
             <X className="w-4 h-4" />
           </button>
         </div>
-        <div className="grid gap-2.5">{filterSelects}</div>
+        <div className="grid gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              setQuery((p) => ({ ...p, view: p.view === "favorites" ? "library" : "favorites", group_id: "" }));
+              filterDialogRef.current?.close();
+            }}
+            className={`flex items-center justify-between rounded-md border px-2.5 py-2 text-xs ${
+              query.view === "favorites"
+                ? "border-amber-500 bg-amber-500/15 text-amber-300"
+                : "border-zinc-800 bg-zinc-900 text-zinc-200"
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <Star className="w-3.5 h-3.5" />
+              Favorites only
+            </span>
+            <span className="tabular-nums text-zinc-400">{appState?.counts.favorites ?? 0}</span>
+          </button>
+          {(appState?.groups.length ?? 0) > 0 && (
+            <select
+              aria-label="Filter by collection or group"
+              value={query.group_id}
+              onChange={(e) => setQuery((p) => ({ ...p, view: "library", group_id: e.target.value }))}
+              className="rounded-md bg-zinc-900 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-200"
+            >
+              <option value="">All collections &amp; groups</option>
+              {(appState?.groups ?? []).map((g) => (
+                <option key={g.id} value={g.id}>
+                  [{g.type}] {g.name} ({g.item_count})
+                </option>
+              ))}
+            </select>
+          )}
+          {filterSelects}
+        </div>
         <div className="mt-4 flex justify-between">
           <button
             type="button"

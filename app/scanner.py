@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -21,58 +22,77 @@ def _is_excluded(name: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatch(name, pat) for pat in patterns)
 
 
-def _classify_initial(rel_path: str, filename: str, ext: str) -> tuple[str, list[str], str]:
-    """Deterministic Level-1 metadata. Applied only to newly discovered items."""
+KEYWORD_TAGS: list[tuple[tuple[str, ...], str]] = [
+    (("halftone",), "halftone"),
+    (("distress", "grunge", "grain", "paper", "texture"), "texture"),
+    (("distress",), "distressed"),
+    (("vintage", "retro"), "vintage"),
+    (("logo", "crest", "badge", "emblem", "monogram"), "logo"),
+    (("mockup",), "mockup"),
+    (("cricut", "cut"), "cricut"),
+    (("screenprint", "plastisol", "dtf", "print"), "print"),
+    (("merch", "tee", "shirt", "apparel"), "merch"),
+    (("brush", "stipple"), "brush"),
+    (("template",), "template"),
+    (("license", "ofl"), "license"),
+]
+
+
+def _classify_initial(rel_path: str, filename: str, ext: str) -> tuple[str, list[str], str, list[str]]:
+    """Deterministic Level-1 + Level-2 metadata. Applied only to unreviewed items."""
     stem = os.path.splitext(filename)[0]
     title = stem.replace("_", " ").strip() if ("_" in stem and " " not in stem) else stem
     title = title or filename
     lower = f"{rel_path}/{filename}".lower()
+    tokens = set(re.split(r"[^a-z0-9]+", lower))
+
+    tags = sorted({tag for kws, tag in KEYWORD_TAGS if any(k in tokens or k in lower for k in kws)})
 
     if ext in {"af"}:
-        return "source", ["Affinity Designer", "Affinity Photo", "Affinity Publisher"], title
+        return "source", ["Affinity Designer", "Affinity Photo", "Affinity Publisher"], title, tags
     if ext in {"afdesign"}:
-        return "source", ["Affinity Designer"], title
+        return "source", ["Affinity Designer"], title, tags
     if ext in {"afphoto"}:
-        return "source", ["Affinity Photo"], title
+        return "source", ["Affinity Photo"], title, tags
     if ext in {"afpub"}:
-        return "source", ["Affinity Publisher"], title
+        return "source", ["Affinity Publisher"], title, tags
     if ext in {"afbrushes", "afmacro", "afmacros"}:
-        return "brush" if ext == "afbrushes" else "script", ["Affinity Designer", "Affinity Photo"], title
+        return "brush" if ext == "afbrushes" else "script", ["Affinity Designer", "Affinity Photo"], title, tags
     if ext in {"procreate"}:
-        return "source", ["Procreate"], title
+        return "source", ["Procreate"], title, tags
     if ext in {"brush", "brushset"}:
-        return "brush", ["Procreate"], title
+        return "brush", ["Procreate"], title, tags
     if ext in {"sut"}:
-        return "brush", ["Clip Studio Paint"], title
+        return "brush", ["Clip Studio Paint"], title, tags
     if ext in {"abr"}:
-        return "brush", ["Photoshop"], title
+        return "brush", ["Photoshop"], title, tags
     if ext in {"atn", "pat", "acb", "grd", "csf"}:
-        return "other", ["Photoshop"], title
+        return "other", ["Photoshop"], title, tags
     if ext in {"psd", "psb", "psdt"}:
-        return "source", ["Photoshop", "Affinity Photo"], title
+        return "source", ["Photoshop", "Affinity Photo"], title, tags
     if ext in {"ai", "ait"}:
-        return "vector", ["Illustrator", "Affinity Designer"], title
+        return "vector", ["Illustrator", "Affinity Designer"], title, tags
     if ext in {"svg", "eps", "cdr"}:
-        return "vector", ["Affinity Designer", "Illustrator", "Cricut"], title
+        return "vector", ["Affinity Designer", "Illustrator", "Cricut"], title, tags
     if ext in {"otf", "ttf", "woff", "woff2"}:
-        return "font", [], title
+        return "font", [], title, tags
     if ext in {"pdf"}:
-        return "document", [], title
+        return "document", [], title, tags
     if ext in {"zip", "rar", "7z"}:
-        return "archive", [], title
+        return "archive", [], title, tags
     if ext in {"py", "js", "ts", "sh", "jsx"}:
-        return "script", [], title
+        return "script", [], title, tags
     if ext in {"png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "bmp", "heic", "jxl"}:
         if any(k in lower for k in ("texture", "halftone", "distress", "grain", "paper", "grunge")):
-            return "texture", [], title
+            return "texture", [], title, tags
         if "mockup" in lower:
-            return "mockup", [], title
+            return "mockup", [], title, tags
         if "screenshot" in lower:
-            return "screenshot", [], title
+            return "screenshot", [], title, tags
         if any(k in lower for k in ("reference", "inspo", "inspiration", "idea")):
-            return "reference", [], title
-        return "image", [], title
-    return "other", [], title
+            return "reference", [], title, tags
+        return "image", [], title, tags
+    return "other", [], title, tags
 
 
 def scan_root(
@@ -210,7 +230,7 @@ def scan_root(
                     updated += 1
             else:
                 item_id = str(uuid.uuid4())
-                kind, apps, title = _classify_initial(rel_path, entry.name, ext)
+                kind, apps, title, tags = _classify_initial(rel_path, entry.name, ext)
                 conn.execute(
                     """
                     INSERT INTO items(
@@ -226,6 +246,13 @@ def scan_root(
                         "INSERT OR IGNORE INTO item_apps(item_id, app) VALUES (?, ?)",
                         [(item_id, app) for app in apps],
                     )
+                for tag_name in tags:
+                    tid = db._ensure_tag(conn, tag_name)
+                    if tid is not None:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO item_tags(item_id, tag_id) VALUES (?, ?)",
+                            (item_id, tid),
+                        )
                 new_fts_ids.append(item_id)
                 added += 1
 

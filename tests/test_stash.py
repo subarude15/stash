@@ -142,7 +142,7 @@ def test_phase1_acceptance(tmp_path: Path) -> None:
         assert updated["kind"] == "vector"
         assert updated["review"] == "reviewed"
         assert updated["favorite"] is True
-        assert updated["tags"] == ["badge", "smokey"]
+        assert updated["tags"] == ["badge", "logo", "smokey"]
 
         # Search by tag, path, prefix
         assert client.get("/api/items?q=smok").json()["total"] == 1
@@ -169,7 +169,7 @@ def test_phase1_acceptance(tmp_path: Path) -> None:
         assert item["kind"] == "vector"
         assert item["review"] == "reviewed"
         assert item["favorite"] is True
-        assert item["tags"] == ["badge", "smokey"]
+        assert item["tags"] == ["badge", "logo", "smokey"]
         assert item["preview"] == "ok"
         assert item["preview_w"] == 400
 
@@ -187,7 +187,7 @@ def test_phase1_acceptance(tmp_path: Path) -> None:
         assert st["counts"]["missing"] == 0
         item = client3.get(f"/api/items/{png_id}").json()
         assert item["availability"] == "inaccessible"
-        assert item["tags"] == ["badge", "smokey"]
+        assert item["tags"] == ["badge", "logo", "smokey"]
 
     # Root completely deleted -> also unavailable, never deletes catalog rows
     lib.rmdir()
@@ -267,4 +267,71 @@ def test_bulk_patch_and_views(tmp_path: Path) -> None:
         assert client.get("/api/items?tag=print").json()["total"] == 2
         client.patch("/api/items", json={"ids": [ids[0]], "remove_tags": ["print"]})
         assert client.get("/api/items?tag=print").json()["total"] == 1
+
+
+def test_groups_projects_packs_and_rules(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    (lib / "Textures").mkdir(parents=True)
+    (lib / "Logos").mkdir(parents=True)
+    Image.new("RGB", (64, 64), (10, 10, 10)).save(lib / "Textures" / "vintage_halftone_grain.png", format="PNG")
+    (lib / "Logos" / "crest_v1.af").write_bytes(b"\x00\xffKAtest-v3")
+
+    cfg = _write_cfg(tmp_path, lib)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+        items = {i["rel_path"]: i for i in client.get("/api/items").json()["items"]}
+        tex = items["Textures/vintage_halftone_grain.png"]
+        af = items["Logos/crest_v1.af"]
+
+        # Level-2 deterministic rules suggested tags & Affinity v3 apps on unreviewed items
+        assert "halftone" in tex["tags"]
+        assert "vintage" in tex["tags"]
+        assert "texture" in tex["tags"]
+        assert af["kind"] == "source"
+        assert "Affinity Designer" in af["apps"]
+        assert "logo" in af["tags"]
+
+        # Mark reviewed + edit tags -> rescan after file change never overwrites user metadata
+        client.patch("/api/items", json={"ids": [tex["id"]], "review": "reviewed", "set_tags": ["keep-me"]})
+        Image.new("RGB", (96, 96), (20, 20, 20)).save(lib / "Textures" / "vintage_halftone_grain.png", format="PNG")
+        app.state.run_scan_sync()
+        assert client.get(f"/api/items/{tex['id']}").json()["tags"] == ["keep-me"]
+
+        # Create project, collection, pack
+        proj = client.post("/api/groups", json={"type": "project", "name": "Autumn Drop", "status": "active"}).json()
+        col = client.post("/api/groups", json={"type": "collection", "name": "Print Textures"}).json()
+        pack = client.post("/api/groups", json={"type": "pack", "name": "Starter Kit"}).json()
+
+        client.post(f"/api/groups/{proj['id']}/items", json={"item_ids": [af["id"]], "role": "source"})
+        client.post(f"/api/groups/{proj['id']}/items", json={"item_ids": [tex["id"]], "role": "reference"})
+        client.post(f"/api/groups/{col['id']}/items", json={"item_ids": [tex["id"]]})
+        client.post(f"/api/groups/{pack['id']}/items", json={"item_ids": [tex["id"]]})
+
+        # Filter by group_id
+        proj_items = client.get(f"/api/items?group_id={proj['id']}").json()
+        assert proj_items["total"] == 2
+        fetched_af = client.get(f"/api/items/{af['id']}").json()
+        assert fetched_af["groups"] == [{"id": proj["id"], "type": "project", "name": "Autumn Drop", "role": "source"}]
+
+        # Update role & patch project status
+        client.post(f"/api/groups/{proj['id']}/items", json={"item_ids": [af["id"]], "role": "print-ready"})
+        client.patch(f"/api/groups/{proj['id']}", json={"status": "finished", "notes": "Sent to printer"})
+        assert client.get(f"/api/items/{af['id']}").json()["groups"][0]["role"] == "print-ready"
+
+        # Remove item from collection; delete pack -> items remain in catalog
+        client.post(f"/api/groups/{col['id']}/remove", json={"item_ids": [tex["id"]]})
+        assert client.get(f"/api/items?group_id={col['id']}").json()["total"] == 0
+        assert client.delete(f"/api/groups/{pack['id']}").status_code == 200
+        assert client.get(f"/api/items/{tex['id']}").status_code == 200
+
+    # Persists across restart
+    app2 = create_app(cfg, scan_on_startup=False)
+    with TestClient(app2) as client2:
+        st = client2.get("/api/state").json()
+        names = {g["name"]: g for g in st["groups"]}
+        assert names["Autumn Drop"]["status"] == "finished"
+        assert names["Autumn Drop"]["item_count"] == 2
+        assert "Starter Kit" not in names
+
 

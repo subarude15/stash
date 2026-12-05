@@ -1,4 +1,5 @@
-export type ViewMode = "library" | "inbox" | "ideas" | "favorites";
+export type ViewMode = "library" | "inbox" | "projects" | "packs" | "ideas" | "favorites";
+export type GroupType = "collection" | "project" | "pack";
 
 export const KINDS = [
   "image",
@@ -23,11 +24,33 @@ export const APPS = [
   "Procreate",
   "Photoshop",
   "Illustrator",
+  "Clip Studio Paint",
   "Cricut",
 ] as const;
 
 export const STATUSES = ["", "concept", "active", "finished", "abandoned"] as const;
 export const REVIEWS = ["unreviewed", "reviewed", "deferred"] as const;
+export const ROLES = ["", "source", "reference", "export", "mockup", "print-ready"] as const;
+
+export interface ItemGroupRef {
+  id: string;
+  type: GroupType;
+  name: string;
+  role: string;
+}
+
+export interface GroupInfo {
+  id: string;
+  type: GroupType;
+  name: string;
+  status: string;
+  notes: string;
+  cover_item_id: string | null;
+  preview_item_id: string | null;
+  preview_item_ext?: string | null;
+  item_count: number;
+  created: number;
+}
 
 export interface Item {
   id: string;
@@ -51,6 +74,7 @@ export interface Item {
   preview_h: number | null;
   apps: string[];
   tags: string[];
+  groups: ItemGroupRef[];
 }
 
 export interface RootInfo {
@@ -82,6 +106,7 @@ export interface AppState {
     tags: { name: string; count: number }[];
     exts: string[];
   };
+  groups: GroupInfo[];
 }
 
 export interface ItemQuery {
@@ -93,6 +118,7 @@ export interface ItemQuery {
   ext: string;
   review: string;
   availability: string;
+  group_id: string;
   sort: string;
 }
 
@@ -124,7 +150,7 @@ export function fetchState(): Promise<AppState> {
 
 export function fetchItems(query: ItemQuery, limit = 200, offset = 0): Promise<{ items: Item[]; total: number }> {
   const p = new URLSearchParams();
-  p.set("view", query.view);
+  p.set("view", query.view === "projects" || query.view === "packs" ? "library" : query.view);
   if (query.q.trim()) p.set("q", query.q.trim());
   if (query.kind) p.set("kind", query.kind);
   if (query.app) p.set("app", query.app);
@@ -132,6 +158,7 @@ export function fetchItems(query: ItemQuery, limit = 200, offset = 0): Promise<{
   if (query.ext) p.set("ext", query.ext);
   if (query.review) p.set("review", query.review);
   if (query.availability) p.set("availability", query.availability);
+  if (query.group_id) p.set("group_id", query.group_id);
   if (query.sort) p.set("sort", query.sort);
   p.set("limit", String(limit));
   p.set("offset", String(offset));
@@ -143,6 +170,45 @@ export function patchItems(payload: PatchPayload): Promise<{ items: Item[] }> {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+  });
+}
+
+export function createGroup(payload: { type: GroupType; name: string; status?: string; notes?: string }): Promise<GroupInfo> {
+  return req("/api/groups", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function patchGroup(
+  groupId: string,
+  payload: { name?: string; status?: string; notes?: string }
+): Promise<GroupInfo> {
+  return req(`/api/groups/${groupId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteGroup(groupId: string): Promise<{ status: string }> {
+  return req(`/api/groups/${groupId}`, { method: "DELETE" });
+}
+
+export function addGroupItems(groupId: string, itemIds: string[], role = ""): Promise<GroupInfo> {
+  return req(`/api/groups/${groupId}/items`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ item_ids: itemIds, role }),
+  });
+}
+
+export function removeGroupItems(groupId: string, itemIds: string[]): Promise<GroupInfo> {
+  return req(`/api/groups/${groupId}/remove`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ item_ids: itemIds }),
   });
 }
 

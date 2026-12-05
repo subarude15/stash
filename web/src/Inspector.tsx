@@ -17,11 +17,13 @@ import {
   APPS,
   KINDS,
   REVIEWS,
+  ROLES,
   STATUSES,
   displayPathFor,
   downloadUrl,
   formatBytes,
   previewImageUrl,
+  type GroupInfo,
   type Item,
   type PatchPayload,
 } from "./api.ts";
@@ -29,8 +31,12 @@ import {
 interface Props {
   item: Item;
   allTags: string[];
+  allGroups: GroupInfo[];
   onClose: () => void;
   onPatch: (payload: PatchPayload) => Promise<void>;
+  onAddGroup: (groupId: string, itemIds: string[], role?: string) => Promise<void>;
+  onRemoveGroup: (groupId: string, itemIds: string[]) => Promise<void>;
+  onOpenGroup: (groupId: string) => void;
 }
 
 export function KindGlyph({ item, className = "w-8 h-8" }: { item: Item; className?: string }) {
@@ -42,17 +48,30 @@ export function KindGlyph({ item, className = "w-8 h-8" }: { item: Item; classNa
   return <Layers className={className} />;
 }
 
-export function Inspector({ item, allTags, onClose, onPatch }: Props) {
+export function Inspector({
+  item,
+  allTags,
+  allGroups,
+  onClose,
+  onPatch,
+  onAddGroup,
+  onRemoveGroup,
+  onOpenGroup,
+}: Props) {
   const [title, setTitle] = useState(item.title);
   const [notes, setNotes] = useState(item.notes);
   const [tagInput, setTagInput] = useState("");
   const [copied, setCopied] = useState(false);
+  const [pickGroupId, setPickGroupId] = useState("");
+  const [pickRole, setPickRole] = useState("");
 
   useEffect(() => {
     setTitle(item.title);
     setNotes(item.notes);
     setTagInput("");
     setCopied(false);
+    setPickGroupId("");
+    setPickRole("");
   }, [item.id, item.title, item.notes]);
 
   const imgUrl = previewImageUrl(item, "l");
@@ -311,6 +330,106 @@ export function Inspector({ item, allTags, onClose, onPatch }: Props) {
               );
             })}
           </div>
+        </div>
+
+        {/* Projects, collections & packs */}
+        <div>
+          <span className="block text-[11px] font-medium uppercase tracking-wider text-zinc-400 mb-1.5">
+            Projects, collections &amp; packs
+          </span>
+          <div className="space-y-1.5 mb-2">
+            {item.groups.map((g) => (
+              <div
+                key={g.id}
+                className="flex items-center justify-between gap-1.5 rounded-md bg-zinc-950 border border-zinc-800 px-2 py-1 text-xs"
+              >
+                <button
+                  type="button"
+                  onClick={() => onOpenGroup(g.id)}
+                  className="flex items-center gap-1.5 min-w-0 text-left hover:text-amber-300"
+                >
+                  <span className="text-[10px] uppercase text-zinc-500 shrink-0">{g.type}</span>
+                  <span className="truncate text-zinc-200">{g.name}</span>
+                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  {g.type === "project" && (
+                    <select
+                      aria-label={`Role in ${g.name}`}
+                      value={g.role}
+                      onChange={(e) => void onAddGroup(g.id, [item.id], e.target.value)}
+                      className="rounded bg-zinc-900 border border-zinc-700 px-1.5 py-0.5 text-[11px] text-amber-300 capitalize"
+                    >
+                      {ROLES.map((r) => (
+                        <option key={r || "none"} value={r}>
+                          {r || "role..."}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void onRemoveGroup(g.id, [item.id])}
+                    aria-label={`Remove from ${g.name}`}
+                    className="p-0.5 text-zinc-500 hover:text-zinc-100"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+            ))}
+            {item.groups.length === 0 && <span className="text-xs text-zinc-500">Not in any group</span>}
+          </div>
+
+          {allGroups.length > 0 && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!pickGroupId) return;
+                const g = allGroups.find((x) => x.id === pickGroupId);
+                void onAddGroup(pickGroupId, [item.id], g?.type === "project" ? pickRole : "");
+                setPickGroupId("");
+                setPickRole("");
+              }}
+              className="flex flex-wrap gap-1.5"
+            >
+              <select
+                aria-label="Add item to group"
+                value={pickGroupId}
+                onChange={(e) => setPickGroupId(e.target.value)}
+                className="flex-1 min-w-0 rounded-md bg-zinc-950 border border-zinc-800 px-2 py-1.5 text-xs text-zinc-200"
+              >
+                <option value="">Add to project / collection / pack...</option>
+                {allGroups
+                  .filter((g) => !item.groups.some((ig) => ig.id === g.id))
+                  .map((g) => (
+                    <option key={g.id} value={g.id}>
+                      [{g.type}] {g.name}
+                    </option>
+                  ))}
+              </select>
+              {allGroups.find((g) => g.id === pickGroupId)?.type === "project" && (
+                <select
+                  aria-label="Project role"
+                  value={pickRole}
+                  onChange={(e) => setPickRole(e.target.value)}
+                  className="rounded-md bg-zinc-950 border border-zinc-800 px-2 py-1.5 text-xs text-zinc-200 capitalize"
+                >
+                  {ROLES.map((r) => (
+                    <option key={r || "none"} value={r}>
+                      {r || "role..."}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                type="submit"
+                disabled={!pickGroupId}
+                className="rounded-md bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+              >
+                Add
+              </button>
+            </form>
+          )}
         </div>
 
         {/* Notes */}

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 import tomllib
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -97,6 +98,70 @@ class PatchItemsRequest(BaseModel):
     def _v_review(cls, v: str | None) -> str | None:
         if v is not None and v not in db.ALLOWED_REVIEWS:
             raise ValueError(f"Unsupported review state: {v}")
+        return v
+
+
+class CreateGroupRequest(BaseModel):
+    type: str
+    name: str
+    status: str = ""
+    notes: str = ""
+
+    @field_validator("type")
+    @classmethod
+    def _v_type(cls, v: str) -> str:
+        if v not in db.ALLOWED_GROUP_TYPES:
+            raise ValueError(f"Unsupported group type: {v}")
+        return v
+
+    @field_validator("name")
+    @classmethod
+    def _v_name(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("Name cannot be empty")
+        return v
+
+    @field_validator("status")
+    @classmethod
+    def _v_status(cls, v: str) -> str:
+        if v not in db.ALLOWED_STATUSES:
+            raise ValueError(f"Unsupported status: {v}")
+        return v
+
+
+class PatchGroupRequest(BaseModel):
+    name: str | None = None
+    status: str | None = None
+    notes: str | None = None
+    cover_item_id: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _v_name(cls, v: str | None) -> str | None:
+        if v is not None:
+            v = v.strip()
+            if not v:
+                raise ValueError("Name cannot be empty")
+        return v
+
+    @field_validator("status")
+    @classmethod
+    def _v_status(cls, v: str | None) -> str | None:
+        if v is not None and v not in db.ALLOWED_STATUSES:
+            raise ValueError(f"Unsupported status: {v}")
+        return v
+
+
+class GroupItemsRequest(BaseModel):
+    item_ids: list[str] = Field(min_length=1, max_length=500)
+    role: str = ""
+
+    @field_validator("role")
+    @classmethod
+    def _v_role(cls, v: str) -> str:
+        if v not in db.ALLOWED_ROLES:
+            raise ValueError(f"Unsupported role: {v}")
         return v
 
 
@@ -208,6 +273,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
         favorite: bool | None = None,
         availability: str = "",
         root_id: int | None = None,
+        group_id: str = "",
         sort: str = "recent",
         limit: int = Query(120, ge=1, le=500),
         offset: int = Query(0, ge=0),
@@ -225,6 +291,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 favorite=favorite,
                 availability=availability,
                 root_id=root_id,
+                group_id=group_id,
                 sort=sort,
                 limit=limit,
                 offset=offset,
@@ -247,6 +314,51 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
         if not updated:
             raise HTTPException(status_code=404, detail="No matching items")
         return {"items": updated}
+
+    @app.post("/api/groups", status_code=201)
+    def create_group(payload: CreateGroupRequest) -> dict[str, Any]:
+        with db_lock:
+            return db.create_group(
+                conn,
+                group_type=payload.type,
+                name=payload.name,
+                status=payload.status,
+                notes=payload.notes,
+                created=time.time(),
+            )
+
+    @app.patch("/api/groups/{group_id}")
+    def patch_group(group_id: str, payload: PatchGroupRequest) -> dict[str, Any]:
+        changes = payload.model_dump(exclude_unset=True)
+        with db_lock:
+            group = db.patch_group(conn, group_id, changes)
+        if not group:
+            raise HTTPException(status_code=404, detail="Group not found")
+        return group
+
+    @app.delete("/api/groups/{group_id}")
+    def delete_group(group_id: str) -> dict[str, str]:
+        with db_lock:
+            ok = db.delete_group(conn, group_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Group not found")
+        return {"status": "deleted"}
+
+    @app.post("/api/groups/{group_id}/items")
+    def add_group_items(group_id: str, payload: GroupItemsRequest) -> dict[str, Any]:
+        with db_lock:
+            group = db.set_group_items(conn, group_id, payload.item_ids, role=payload.role)
+        if not group:
+            raise HTTPException(status_code=404, detail="Group not found")
+        return group
+
+    @app.post("/api/groups/{group_id}/remove")
+    def remove_group_items(group_id: str, payload: GroupItemsRequest) -> dict[str, Any]:
+        with db_lock:
+            group = db.remove_group_items(conn, group_id, payload.item_ids)
+        if not group:
+            raise HTTPException(status_code=404, detail="Group not found")
+        return group
 
     @app.get("/api/items/{item_id}/thumb/{size}")
     def get_thumb(item_id: str, size: str) -> FileResponse:

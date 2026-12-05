@@ -5,7 +5,9 @@ import re
 import sqlite3
 from typing import Any
 
-SCHEMA_VERSION = 1
+import uuid
+
+SCHEMA_VERSION = 2
 
 ALLOWED_REVIEWS = {"unreviewed", "reviewed", "deferred"}
 ALLOWED_STATUSES = {"", "concept", "active", "finished", "abandoned"}
@@ -13,6 +15,8 @@ ALLOWED_KINDS = {
     "image", "texture", "mockup", "screenshot", "reference",
     "vector", "brush", "font", "source", "document", "archive", "script", "other",
 }
+ALLOWED_GROUP_TYPES = {"collection", "project", "pack"}
+ALLOWED_ROLES = {"", "source", "reference", "export", "mockup", "print-ready"}
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS roots (
@@ -77,6 +81,27 @@ CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
 );
 """
 
+SCHEMA_V2_SQL = """
+CREATE TABLE IF NOT EXISTS groups (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL CHECK(type IN ('collection', 'project', 'pack')),
+    name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    cover_item_id TEXT,
+    created REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS group_items (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    role TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(group_id, item_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_items_item ON group_items(item_id);
+"""
+
 
 def connect(db_path: str | os.PathLike[str]) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
@@ -90,8 +115,11 @@ def connect(db_path: str | os.PathLike[str]) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     ver = conn.execute("PRAGMA user_version").fetchone()[0]
-    if ver == 0:
+    if ver < 1:
         conn.executescript(SCHEMA_SQL)
+    if ver < 2:
+        conn.executescript(SCHEMA_V2_SQL)
+    if ver < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
 
@@ -170,6 +198,20 @@ def _hydrate_items(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[di
         ids,
     ):
         tags_map[r["item_id"]].append(r["name"])
+    groups_map: dict[str, list[dict[str, str]]] = {i: [] for i in ids}
+    for r in conn.execute(
+        f"""
+        SELECT gi.item_id, g.id, g.type, g.name, gi.role
+        FROM group_items gi
+        JOIN groups g ON g.id = gi.group_id
+        WHERE gi.item_id IN ({ph})
+        ORDER BY g.type, g.name COLLATE NOCASE
+        """,
+        ids,
+    ):
+        groups_map[r["item_id"]].append(
+            {"id": r["id"], "type": r["type"], "name": r["name"], "role": r["role"]}
+        )
     out = []
     for r in rows:
         d = dict(r)
@@ -177,6 +219,7 @@ def _hydrate_items(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[di
         d["is_fixture"] = bool(d["is_fixture"])
         d["apps"] = apps_map[d["id"]]
         d["tags"] = tags_map[d["id"]]
+        d["groups"] = groups_map[d["id"]]
         out.append(d)
     return out
 
@@ -215,6 +258,7 @@ def list_items(
     favorite: bool | None = None,
     availability: str = "",
     root_id: int | None = None,
+    group_id: str = "",
     sort: str = "recent",
     limit: int = 120,
     offset: int = 0,
@@ -254,6 +298,9 @@ def list_items(
     if root_id is not None:
         where.append("i.root_id = ?")
         params.append(root_id)
+    if group_id:
+        where.append("EXISTS (SELECT 1 FROM group_items gi WHERE gi.item_id = i.id AND gi.group_id = ?)")
+        params.append(group_id)
     if app:
         where.append("EXISTS (SELECT 1 FROM item_apps ia WHERE ia.item_id = i.id AND ia.app = ?)")
         params.append(app)
@@ -400,9 +447,122 @@ def get_state(conn: sqlite3.Connection, scanning: bool) -> dict[str, Any]:
         )
     ]
     exts = [r[0] for r in conn.execute("SELECT DISTINCT ext FROM items WHERE ext != '' ORDER BY ext")]
+    groups = list_groups(conn)
     return {
         "scanning": scanning,
         "roots": roots,
         "counts": counts,
         "facets": {"kinds": kinds, "apps": apps, "tags": tags, "exts": exts},
+        "groups": groups,
     }
+
+
+def list_groups(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT g.*,
+               COUNT(gi.item_id) AS item_count,
+               COALESCE(
+                   g.cover_item_id,
+                   (SELECT i.id FROM group_items gi2
+                    JOIN items i ON i.id = gi2.item_id
+                    WHERE gi2.group_id = g.id AND i.availability = 'present' AND (i.preview = 'ok' OR i.ext = 'svg')
+                    LIMIT 1)
+               ) AS preview_item_id,
+               (SELECT i.ext FROM items i WHERE i.id = COALESCE(
+                   g.cover_item_id,
+                   (SELECT i2.id FROM group_items gi2
+                    JOIN items i2 ON i2.id = gi2.item_id
+                    WHERE gi2.group_id = g.id AND i2.availability = 'present' AND (i2.preview = 'ok' OR i2.ext = 'svg')
+                    LIMIT 1)
+               )) AS preview_item_ext
+        FROM groups g
+        LEFT JOIN group_items gi ON gi.group_id = g.id
+        GROUP BY g.id
+        ORDER BY g.type, g.name COLLATE NOCASE
+        """
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_group(conn: sqlite3.Connection, group_id: str) -> dict[str, Any] | None:
+    for g in list_groups(conn):
+        if g["id"] == group_id:
+            return g
+    return None
+
+
+def create_group(
+    conn: sqlite3.Connection,
+    *,
+    group_type: str,
+    name: str,
+    status: str = "",
+    notes: str = "",
+    created: float,
+) -> dict[str, Any]:
+    gid = str(uuid.uuid4())
+    conn.execute(
+        "INSERT INTO groups(id, type, name, status, notes, created) VALUES (?, ?, ?, ?, ?, ?)",
+        (gid, group_type, name, status, notes, created),
+    )
+    conn.commit()
+    return get_group(conn, gid)  # type: ignore[return-value]
+
+
+def patch_group(conn: sqlite3.Connection, group_id: str, changes: dict[str, Any]) -> dict[str, Any] | None:
+    if not conn.execute("SELECT 1 FROM groups WHERE id = ?", (group_id,)).fetchone():
+        return None
+    sets: list[str] = []
+    vals: list[Any] = []
+    for col in ("name", "status", "notes", "cover_item_id"):
+        if col in changes:
+            sets.append(f"{col} = ?")
+            vals.append(changes[col])
+    if sets:
+        conn.execute(f"UPDATE groups SET {', '.join(sets)} WHERE id = ?", [*vals, group_id])
+        conn.commit()
+    return get_group(conn, group_id)
+
+
+def delete_group(conn: sqlite3.Connection, group_id: str) -> bool:
+    cur = conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def set_group_items(
+    conn: sqlite3.Connection,
+    group_id: str,
+    item_ids: list[str],
+    role: str = "",
+) -> dict[str, Any] | None:
+    if not conn.execute("SELECT 1 FROM groups WHERE id = ?", (group_id,)).fetchone():
+        return None
+    if item_ids:
+        ph = ",".join("?" * len(item_ids))
+        valid = [r["id"] for r in conn.execute(f"SELECT id FROM items WHERE id IN ({ph})", item_ids)]
+        conn.executemany(
+            """
+            INSERT INTO group_items(group_id, item_id, role)
+            VALUES (?, ?, ?)
+            ON CONFLICT(group_id, item_id) DO UPDATE SET role = excluded.role
+            """,
+            [(group_id, iid, role) for iid in valid],
+        )
+        conn.commit()
+    return get_group(conn, group_id)
+
+
+def remove_group_items(conn: sqlite3.Connection, group_id: str, item_ids: list[str]) -> dict[str, Any] | None:
+    if not conn.execute("SELECT 1 FROM groups WHERE id = ?", (group_id,)).fetchone():
+        return None
+    if item_ids:
+        ph = ",".join("?" * len(item_ids))
+        conn.execute(
+            f"DELETE FROM group_items WHERE group_id = ? AND item_id IN ({ph})",
+            [group_id, *item_ids],
+        )
+        conn.commit()
+    return get_group(conn, group_id)
+
