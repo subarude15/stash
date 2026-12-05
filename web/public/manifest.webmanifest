@@ -1,0 +1,17 @@
+{
+  "name": "Stash",
+  "short_name": "Stash",
+  "description": "Personal visual creative asset library",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

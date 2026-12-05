@@ -1,0 +1,186 @@
+export type ViewMode = "library" | "inbox" | "ideas" | "favorites";
+
+export const KINDS = [
+  "image",
+  "texture",
+  "mockup",
+  "screenshot",
+  "reference",
+  "vector",
+  "brush",
+  "font",
+  "source",
+  "document",
+  "archive",
+  "script",
+  "other",
+] as const;
+
+export const APPS = [
+  "Affinity Designer",
+  "Affinity Photo",
+  "Affinity Publisher",
+  "Procreate",
+  "Photoshop",
+  "Illustrator",
+  "Cricut",
+] as const;
+
+export const STATUSES = ["", "concept", "active", "finished", "abandoned"] as const;
+export const REVIEWS = ["unreviewed", "reviewed", "deferred"] as const;
+
+export interface Item {
+  id: string;
+  root_id: number;
+  root_name: string;
+  root_display_path: string;
+  is_fixture: boolean;
+  rel_path: string;
+  ext: string;
+  size: number;
+  mtime_ns: number;
+  kind: string;
+  title: string;
+  notes: string;
+  status: string;
+  favorite: boolean;
+  review: "unreviewed" | "reviewed" | "deferred";
+  availability: "present" | "missing" | "inaccessible";
+  preview: "pending" | "ok" | "none" | "failed";
+  preview_w: number | null;
+  preview_h: number | null;
+  apps: string[];
+  tags: string[];
+}
+
+export interface RootInfo {
+  id: number;
+  name: string;
+  display_path: string;
+  is_fixture: boolean;
+  status: string;
+  scan_started: number | null;
+  scan_finished: number | null;
+  scan_error: string | null;
+  item_count: number;
+}
+
+export interface AppState {
+  scanning: boolean;
+  roots: RootInfo[];
+  counts: {
+    total: number;
+    inbox: number;
+    ideas: number;
+    favorites: number;
+    missing: number;
+    inaccessible: number;
+  };
+  facets: {
+    kinds: string[];
+    apps: string[];
+    tags: { name: string; count: number }[];
+    exts: string[];
+  };
+}
+
+export interface ItemQuery {
+  view: ViewMode;
+  q: string;
+  kind: string;
+  app: string;
+  tag: string;
+  ext: string;
+  review: string;
+  availability: string;
+  sort: string;
+}
+
+export interface PatchPayload {
+  ids: string[];
+  kind?: string;
+  title?: string;
+  notes?: string;
+  status?: string;
+  favorite?: boolean;
+  review?: string;
+  apps?: string[];
+  add_tags?: string[];
+  remove_tags?: string[];
+}
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const text = await res.text().catch(() => res.statusText);
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export function fetchState(): Promise<AppState> {
+  return req("/api/state");
+}
+
+export function fetchItems(query: ItemQuery, limit = 200, offset = 0): Promise<{ items: Item[]; total: number }> {
+  const p = new URLSearchParams();
+  p.set("view", query.view);
+  if (query.q.trim()) p.set("q", query.q.trim());
+  if (query.kind) p.set("kind", query.kind);
+  if (query.app) p.set("app", query.app);
+  if (query.tag) p.set("tag", query.tag);
+  if (query.ext) p.set("ext", query.ext);
+  if (query.review) p.set("review", query.review);
+  if (query.availability) p.set("availability", query.availability);
+  if (query.sort) p.set("sort", query.sort);
+  p.set("limit", String(limit));
+  p.set("offset", String(offset));
+  return req(`/api/items?${p.toString()}`);
+}
+
+export function patchItems(payload: PatchPayload): Promise<{ items: Item[] }> {
+  return req("/api/items", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function triggerScan(): Promise<{ status: string }> {
+  return req("/api/scan", { method: "POST" });
+}
+
+export const SVG_PREVIEW_CAP = 5 * 1024 * 1024;
+
+export function previewImageUrl(item: Item, size: "s" | "l"): string | null {
+  if (item.availability === "inaccessible") return null;
+  if (item.preview === "ok") {
+    return `/api/items/${item.id}/thumb/${size}?v=${item.mtime_ns}`;
+  }
+  if (item.ext === "svg" && item.size > 0 && item.size <= SVG_PREVIEW_CAP) {
+    return `/api/items/${item.id}/file?v=${item.mtime_ns}`;
+  }
+  return null;
+}
+
+export function downloadUrl(item: Item): string {
+  return `/api/items/${item.id}/file`;
+}
+
+export function displayPathFor(item: Item): string {
+  const base = item.root_display_path.replace(/[\\/]+$/, "");
+  const sep = base.includes("\\") ? "\\" : "/";
+  const rel = sep === "\\" ? item.rel_path.replaceAll("/", "\\") : item.rel_path;
+  return `${base}${sep}${rel}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB"];
+  let val = bytes / 1024;
+  for (const u of units) {
+    if (val < 1024 || u === "GB") return `${val.toFixed(val < 10 ? 1 : 0)} ${u}`;
+    val /= 1024;
+  }
+  return `${bytes} B`;
+}

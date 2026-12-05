@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+import os
+import threading
+import tomllib
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+
+from . import db
+from .previews import thumb_paths
+from .scanner import DEFAULT_EXCLUDES, scan_all
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WEB_DIST = REPO_ROOT / "web" / "dist"
+
+
+def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    path = Path(config_path or os.environ.get("STASH_CONFIG") or (REPO_ROOT / "stash.toml"))
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Config file not found at {path}. Run `python scripts/make_fixtures.py` for a synthetic "
+            f"dev library, or copy stash.example.toml to stash.toml."
+        )
+    with open(path, "rb") as fh:
+        raw = tomllib.load(fh)
+    base = path.parent.resolve()
+    data_dir = (base / raw.get("data_dir", "./data")).resolve()
+    cache_dir = (base / raw.get("cache_dir", "./data/cache")).resolve()
+    roots = []
+    for r in raw.get("roots", []):
+        r_path = Path(r["path"])
+        if not r_path.is_absolute():
+            r_path = (base / r_path).resolve()
+        roots.append(
+            {
+                "name": r["name"],
+                "path": str(r_path),
+                "display_path": r.get("display_path") or str(r_path),
+                "is_fixture": bool(r.get("is_fixture", False)),
+            }
+        )
+    return {
+        "data_dir": data_dir,
+        "cache_dir": cache_dir,
+        "db_path": data_dir / "stash.db",
+        "scan_interval_seconds": int(raw.get("scan_interval_seconds", 0)),
+        "preview_workers": int(raw.get("preview_workers", 2)),
+        "exclude": list(raw.get("exclude", DEFAULT_EXCLUDES)),
+        "roots": roots,
+    }
+
+
+class PatchItemsRequest(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=500)
+    kind: str | None = None
+    title: str | None = None
+    notes: str | None = None
+    status: str | None = None
+    favorite: bool | None = None
+    review: str | None = None
+    apps: list[str] | None = None
+    add_tags: list[str] | None = None
+    remove_tags: list[str] | None = None
+    set_tags: list[str] | None = None
+
+    @field_validator("kind")
+    @classmethod
+    def _v_kind(cls, v: str | None) -> str | None:
+        if v is not None and v not in db.ALLOWED_KINDS:
+            raise ValueError(f"Unsupported kind: {v}")
+        return v
+
+    @field_validator("status")
+    @classmethod
+    def _v_status(cls, v: str | None) -> str | None:
+        if v is not None and v not in db.ALLOWED_STATUSES:
+            raise ValueError(f"Unsupported status: {v}")
+        return v
+
+    @field_validator("title")
+    @classmethod
+    def _v_title(cls, v: str | None) -> str | None:
+        if v is not None:
+            v = v.strip()
+            if not v:
+                raise ValueError("Title cannot be empty")
+        return v
+
+    @field_validator("review")
+    @classmethod
+    def _v_review(cls, v: str | None) -> str | None:
+        if v is not None and v not in db.ALLOWED_REVIEWS:
+            raise ValueError(f"Unsupported review state: {v}")
+        return v
+
+
+def _resolve_item_file(conn: Any, item_id: str) -> tuple[Path, str]:
+    row = conn.execute(
+        """
+        SELECT i.rel_path, r.path AS root_path
+        FROM items i JOIN roots r ON r.id = i.root_id
+        WHERE i.id = ?
+        """,
+        (item_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Item not found")
+
+    rel = row["rel_path"]
+    if not rel or os.path.isabs(rel) or ".." in Path(rel).parts:
+        raise HTTPException(status_code=403, detail="Invalid item path")
+
+    root_real = Path(os.path.realpath(row["root_path"]))
+    # Check each path segment for symlinks before resolving.
+    cur = root_real
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise HTTPException(status_code=403, detail="Symlinks are not served")
+
+    target_real = Path(os.path.realpath(cur))
+    try:
+        target_real.relative_to(root_real)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Path escapes root")
+
+    if not target_real.is_file():
+        raise HTTPException(status_code=404, detail="File not accessible on disk")
+    return target_real, Path(rel).name
+
+
+def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool = True) -> FastAPI:
+    cfg = load_config(config_path)
+    scan_lock = threading.Lock()
+    db_lock = threading.Lock()
+    state = {"scanning": False}
+    conn = db.connect(cfg["db_path"])
+    db.init_db(conn)
+    db.sync_roots(conn, cfg["roots"])
+
+    def run_scan_sync() -> list[dict[str, Any]]:
+        if not scan_lock.acquire(blocking=False):
+            return []
+        state["scanning"] = True
+        scan_conn = db.connect(cfg["db_path"])
+        try:
+            return scan_all(scan_conn, cfg["exclude"], cfg["cache_dir"], workers=cfg["preview_workers"])
+        finally:
+            scan_conn.close()
+            state["scanning"] = False
+            scan_lock.release()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if scan_on_startup:
+            with db_lock:
+                empty = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 0
+            if empty and cfg["roots"]:
+                threading.Thread(target=run_scan_sync, daemon=True).start()
+        stop_event = threading.Event()
+        interval = cfg["scan_interval_seconds"]
+        if interval > 0:
+            def loop() -> None:
+                while not stop_event.wait(interval):
+                    run_scan_sync()
+            threading.Thread(target=loop, daemon=True).start()
+        yield
+        stop_event.set()
+        with scan_lock:
+            pass
+        conn.close()
+
+    app = FastAPI(title="Stash", lifespan=lifespan)
+    app.state.run_scan_sync = run_scan_sync
+    app.state.cfg = cfg
+
+    @app.get("/api/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/api/state")
+    def get_state() -> dict[str, Any]:
+        with db_lock:
+            return db.get_state(conn, state["scanning"])
+
+    @app.post("/api/scan", status_code=202)
+    def trigger_scan() -> dict[str, Any]:
+        if state["scanning"]:
+            return {"status": "already_scanning"}
+        threading.Thread(target=run_scan_sync, daemon=True).start()
+        return {"status": "started"}
+
+    @app.get("/api/items")
+    def list_items(
+        view: str = "library",
+        q: str = "",
+        kind: str = "",
+        app_filter: str = Query("", alias="app"),
+        tag: str = "",
+        ext: str = "",
+        review: str = "",
+        favorite: bool | None = None,
+        availability: str = "",
+        root_id: int | None = None,
+        sort: str = "recent",
+        limit: int = Query(120, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+    ) -> dict[str, Any]:
+        with db_lock:
+            items, total = db.list_items(
+                conn,
+                view=view,
+                q=q,
+                kind=kind,
+                app=app_filter,
+                tag=tag,
+                ext=ext,
+                review=review,
+                favorite=favorite,
+                availability=availability,
+                root_id=root_id,
+                sort=sort,
+                limit=limit,
+                offset=offset,
+            )
+        return {"items": items, "total": total}
+
+    @app.get("/api/items/{item_id}")
+    def get_item(item_id: str) -> dict[str, Any]:
+        with db_lock:
+            item = db.get_item(conn, item_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="Item not found")
+        return item
+
+    @app.patch("/api/items")
+    def patch_items(payload: PatchItemsRequest) -> dict[str, Any]:
+        changes = payload.model_dump(exclude={"ids"}, exclude_unset=True)
+        with db_lock:
+            updated = db.patch_items(conn, payload.ids, changes)
+        if not updated:
+            raise HTTPException(status_code=404, detail="No matching items")
+        return {"items": updated}
+
+    @app.get("/api/items/{item_id}/thumb/{size}")
+    def get_thumb(item_id: str, size: str) -> FileResponse:
+        if size not in ("s", "l"):
+            raise HTTPException(status_code=400, detail="Invalid size")
+        s_path, l_path = thumb_paths(cfg["cache_dir"], item_id)
+        target = (s_path if size == "s" else l_path).resolve()
+        if not target.is_relative_to(cfg["cache_dir"].resolve()):
+            raise HTTPException(status_code=403, detail="Invalid item id")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Thumbnail not available")
+        return FileResponse(
+            target,
+            media_type="image/webp",
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "public, max-age=3600",
+            },
+        )
+
+    @app.get("/api/items/{item_id}/file")
+    def get_file(item_id: str) -> FileResponse:
+        with db_lock:
+            target, filename = _resolve_item_file(conn, item_id)
+        safe_name = filename.replace('"', "")
+        return FileResponse(
+            target,
+            filename=safe_name,
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_name}"',
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox",
+            },
+        )
+
+    if WEB_DIST.is_dir():
+        assets_dir = WEB_DIST / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+        @app.get("/{full_path:path}")
+        def serve_spa(full_path: str) -> Response:
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not found")
+            candidate = (WEB_DIST / full_path).resolve()
+            if full_path and candidate.is_file() and candidate.is_relative_to(WEB_DIST.resolve()):
+                return FileResponse(candidate)
+            return FileResponse(WEB_DIST / "index.html")
+
+    return app
+
+
+def main() -> None:
+    import uvicorn
+    uvicorn.run(create_app(), host="127.0.0.1", port=8000)

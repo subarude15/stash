@@ -1,0 +1,380 @@
+import { useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  Download,
+  FileCode2,
+  FileText,
+  FolderArchive,
+  Layers,
+  Paintbrush,
+  Star,
+  Type,
+  X,
+} from "lucide-react";
+import {
+  APPS,
+  KINDS,
+  REVIEWS,
+  STATUSES,
+  displayPathFor,
+  downloadUrl,
+  formatBytes,
+  previewImageUrl,
+  type Item,
+  type PatchPayload,
+} from "./api.ts";
+
+interface Props {
+  item: Item;
+  allTags: string[];
+  onClose: () => void;
+  onPatch: (payload: PatchPayload) => Promise<void>;
+}
+
+export function KindGlyph({ item, className = "w-8 h-8" }: { item: Item; className?: string }) {
+  if (item.kind === "brush") return <Paintbrush className={className} />;
+  if (item.kind === "font") return <Type className={className} />;
+  if (item.kind === "archive") return <FolderArchive className={className} />;
+  if (item.kind === "script") return <FileCode2 className={className} />;
+  if (item.kind === "document") return <FileText className={className} />;
+  return <Layers className={className} />;
+}
+
+export function Inspector({ item, allTags, onClose, onPatch }: Props) {
+  const [title, setTitle] = useState(item.title);
+  const [notes, setNotes] = useState(item.notes);
+  const [tagInput, setTagInput] = useState("");
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    setTitle(item.title);
+    setNotes(item.notes);
+    setTagInput("");
+    setCopied(false);
+  }, [item.id, item.title, item.notes]);
+
+  const imgUrl = previewImageUrl(item, "l");
+  const fullPath = displayPathFor(item);
+
+  async function saveTitle() {
+    const clean = title.trim();
+    if (clean && clean !== item.title) {
+      await onPatch({ ids: [item.id], title: clean });
+    } else {
+      setTitle(item.title);
+    }
+  }
+
+  async function saveNotes() {
+    if (notes !== item.notes) {
+      await onPatch({ ids: [item.id], notes });
+    }
+  }
+
+  async function addTag(raw: string) {
+    const clean = raw.trim().toLowerCase();
+    if (!clean) return;
+    setTagInput("");
+    await onPatch({ ids: [item.id], add_tags: [clean] });
+  }
+
+  function toggleApp(appName: string) {
+    const next = item.apps.includes(appName)
+      ? item.apps.filter((a) => a !== appName)
+      : [...item.apps, appName];
+    void onPatch({ ids: [item.id], apps: next });
+  }
+
+  async function copyPath() {
+    try {
+      await navigator.clipboard.writeText(fullPath);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard API requires HTTPS or localhost; silently ignore if blocked.
+    }
+  }
+
+  return (
+    <aside
+      aria-label="Asset inspector"
+      className="flex flex-col h-full bg-zinc-900 border-l border-zinc-800 text-zinc-100 overflow-y-auto"
+    >
+      <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800 shrink-0">
+        <span className="text-xs font-medium uppercase tracking-wider text-zinc-400">Inspector</span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => void onPatch({ ids: [item.id], favorite: !item.favorite })}
+            aria-label={item.favorite ? "Remove from favorites" : "Add to favorites"}
+            className={`p-2 rounded-md hover:bg-zinc-800 transition-colors ${
+              item.favorite ? "text-amber-400" : "text-zinc-400"
+            }`}
+          >
+            <Star className="w-4 h-4" fill={item.favorite ? "currentColor" : "none"} />
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close inspector"
+            className="p-2 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      <div className="p-4 space-y-5">
+        {/* Large uncropped preview */}
+        <div className="relative flex items-center justify-center rounded-lg bg-zinc-800/70 border border-zinc-800 aspect-[4/3] overflow-hidden p-2">
+          {imgUrl ? (
+            <img src={imgUrl} alt={item.title} className="max-w-full max-h-full object-contain rounded" />
+          ) : (
+            <div className="flex flex-col items-center gap-2 text-zinc-400">
+              <KindGlyph item={item} className="w-10 h-10 text-zinc-400" />
+              <span className="text-xs font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-300">
+                {item.ext || "file"}
+              </span>
+              {item.preview === "failed" && (
+                <span className="text-[11px] text-amber-400">Preview failed (file malformed or oversized)</span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {item.availability !== "present" && (
+          <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+            <span>
+              File is currently <strong>{item.availability}</strong>. Organization metadata is preserved.
+            </span>
+          </div>
+        )}
+
+        {/* Title */}
+        <div>
+          <label htmlFor="insp-title" className="block text-[11px] font-medium uppercase tracking-wider text-zinc-400 mb-1">
+            Title
+          </label>
+          <input
+            id="insp-title"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            onBlur={() => void saveTitle()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+            }}
+            className="w-full rounded-md bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-sm text-zinc-100 focus:outline-none focus:border-amber-500"
+          />
+        </div>
+
+        {/* Review state */}
+        <div>
+          <span className="block text-[11px] font-medium uppercase tracking-wider text-zinc-400 mb-1.5">
+            Review state
+          </span>
+          <div className="grid grid-cols-3 gap-1.5">
+            {REVIEWS.map((rev) => {
+              const active = item.review === rev;
+              return (
+                <button
+                  key={rev}
+                  type="button"
+                  onClick={() => void onPatch({ ids: [item.id], review: rev })}
+                  className={`py-1.5 px-2 rounded-md text-xs font-medium capitalize border transition-colors ${
+                    active
+                      ? "bg-amber-500 text-zinc-950 border-amber-500"
+                      : "bg-zinc-950 text-zinc-300 border-zinc-800 hover:border-zinc-700"
+                  }`}
+                >
+                  {rev}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Tags */}
+        <div>
+          <label htmlFor="insp-tag" className="block text-[11px] font-medium uppercase tracking-wider text-zinc-400 mb-1.5">
+            Tags
+          </label>
+          <div className="flex flex-wrap gap-1.5 mb-2">
+            {item.tags.map((tag) => (
+              <span
+                key={tag}
+                className="inline-flex items-center gap-1 rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-200"
+              >
+                {tag}
+                <button
+                  type="button"
+                  onClick={() => void onPatch({ ids: [item.id], remove_tags: [tag] })}
+                  aria-label={`Remove tag ${tag}`}
+                  className="text-zinc-400 hover:text-zinc-100"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            ))}
+            {item.tags.length === 0 && <span className="text-xs text-zinc-500">No tags yet</span>}
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void addTag(tagInput);
+            }}
+            className="flex gap-1.5"
+          >
+            <input
+              id="insp-tag"
+              list="stash-all-tags"
+              placeholder="Add tag..."
+              value={tagInput}
+              onChange={(e) => setTagInput(e.target.value)}
+              className="flex-1 min-w-0 rounded-md bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-500"
+            />
+            <datalist id="stash-all-tags">
+              {allTags.filter((t) => !item.tags.includes(t)).map((t) => (
+                <option key={t} value={t} />
+              ))}
+            </datalist>
+            <button
+              type="submit"
+              className="rounded-md bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+            >
+              Add
+            </button>
+          </form>
+        </div>
+
+        {/* Kind & Status */}
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label htmlFor="insp-kind" className="block text-[11px] font-medium uppercase tracking-wider text-zinc-400 mb-1">
+              Kind
+            </label>
+            <select
+              id="insp-kind"
+              value={item.kind}
+              onChange={(e) => void onPatch({ ids: [item.id], kind: e.target.value })}
+              className="w-full rounded-md bg-zinc-950 border border-zinc-800 px-2 py-1.5 text-xs text-zinc-100 capitalize focus:outline-none focus:border-amber-500"
+            >
+              {KINDS.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label htmlFor="insp-status" className="block text-[11px] font-medium uppercase tracking-wider text-zinc-400 mb-1">
+              Creative status
+            </label>
+            <select
+              id="insp-status"
+              value={item.status}
+              onChange={(e) => void onPatch({ ids: [item.id], status: e.target.value })}
+              className="w-full rounded-md bg-zinc-950 border border-zinc-800 px-2 py-1.5 text-xs text-zinc-100 capitalize focus:outline-none focus:border-amber-500"
+            >
+              {STATUSES.map((s) => (
+                <option key={s || "none"} value={s}>
+                  {s || "—"}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* Compatible apps */}
+        <div>
+          <span className="block text-[11px] font-medium uppercase tracking-wider text-zinc-400 mb-1.5">
+            Compatible apps
+          </span>
+          <div className="flex flex-wrap gap-1.5">
+            {APPS.map((app) => {
+              const active = item.apps.includes(app);
+              return (
+                <button
+                  key={app}
+                  type="button"
+                  onClick={() => toggleApp(app)}
+                  className={`rounded-md px-2 py-1 text-xs border transition-colors ${
+                    active
+                      ? "bg-amber-500/15 border-amber-500/60 text-amber-300"
+                      : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {app}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Notes */}
+        <div>
+          <label htmlFor="insp-notes" className="block text-[11px] font-medium uppercase tracking-wider text-zinc-400 mb-1">
+            Notes
+          </label>
+          <textarea
+            id="insp-notes"
+            rows={3}
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            onBlur={() => void saveNotes()}
+            placeholder="Usage notes, licensing, print specs..."
+            className="w-full rounded-md bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-500"
+          />
+        </div>
+
+        {/* File facts & actions */}
+        <div className="border-t border-zinc-800 pt-4 space-y-2.5 text-xs">
+          <div className="flex justify-between text-zinc-400">
+            <span>Format</span>
+            <span className="font-mono uppercase text-zinc-200">{item.ext || "—"}</span>
+          </div>
+          <div className="flex justify-between text-zinc-400">
+            <span>Size</span>
+            <span className="text-zinc-200">{formatBytes(item.size)}</span>
+          </div>
+          {item.preview_w && item.preview_h && (
+            <div className="flex justify-between text-zinc-400">
+              <span>Dimensions</span>
+              <span className="text-zinc-200">
+                {item.preview_w} × {item.preview_h}
+              </span>
+            </div>
+          )}
+          <div className="pt-1">
+            <span className="block text-[11px] text-zinc-500 mb-1">Location ({item.root_name})</span>
+            <div className="flex items-center gap-1.5">
+              <code className="flex-1 min-w-0 truncate rounded bg-zinc-950 border border-zinc-800 px-2 py-1.5 text-[11px] text-zinc-300">
+                {fullPath}
+              </code>
+              <button
+                type="button"
+                onClick={() => void copyPath()}
+                aria-label="Copy path"
+                className="shrink-0 rounded bg-zinc-800 p-1.5 text-zinc-300 hover:bg-zinc-700"
+              >
+                {copied ? <Check className="w-3.5 h-3.5 text-amber-400" /> : <Copy className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          </div>
+          {item.availability === "present" && (
+            <a
+              href={downloadUrl(item)}
+              download
+              className="mt-2 flex items-center justify-center gap-2 w-full rounded-md bg-zinc-100 text-zinc-950 font-medium py-2 text-xs hover:bg-white transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Download original
+            </a>
+          )}
+        </div>
+      </div>
+    </aside>
+  );
+}

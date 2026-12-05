@@ -2,7 +2,7 @@
 
 Canonical record of requirements, architecture, decisions, milestones and acceptance criteria. Keep it current. Rules for agents live in [AGENTS.md](AGENTS.md).
 
-**Status:** Plan approved 2026-12-04. Phase 1 (vertical slice) in progress. NAS audit pending (user will run `scripts/nas_audit.py`).
+**Status:** Phase 1 complete (2026-12-04). Next: NAS audit review and Phase 2a (Organize: groups, projects, packs, deterministic rules).
 
 ## 1. Product
 
@@ -138,6 +138,15 @@ Thumbnails are WebP in two sizes: about 480 px for the grid and about 1600 px fo
 Run it on the NAS over SSH (`python3 nas_audit.py /volume1/<share> --examples > audit.md`). If DSM has no `python3`: `docker run --rm -v /volume1/<share>:/lib:ro -v $PWD:/s python:3.12-alpine python /s/nas_audit.py /lib --examples`. From Windows with Python: `py nas_audit.py \\NAS\<share>`. Review the output before sharing, because folder names, filename words and `--examples` paths can be private. Hermes can run the same command.
 
 The audit decides preview priorities, rule-based classification keywords, pack patterns and whether HEIC/PSB/RAW need dependencies.
+
+**Audit findings (2026-12-04, anonymized aggregate only):**
+
+- **Scale:** ~14,100 files across ~2,300 directories (~82.6 GB, max depth 11); NAS walk completed in 9 s. 94% of files are under 10 MB; 13 files are ≥ 1 GB (primarily large asset-bundle archives and installers).
+- **Format distribution:** ~7,127 fonts (`ttf`/`otf`), ~1,994 raster images (`png`/`jpg`/`tif`/`gif` + 4 `jxl`), ~1,212 `ai`/`pdf`, ~893 `psd`/`psdt`, ~225 `eps`, ~63 `svg`, ~49 Affinity (`afdesign` + 17 Affinity v3 `.af`, plus transient `*~lock~` files), ~21 Procreate (`procreate`/`brushset`/`brush`), ~4 `afbrushes`, ~56 `.sut`, ~25 `.abr`, ~78 archive bundles (`zip`/`rar`/`7z`, up to multi-GB), ~38 `mp4`. **Zero HEIC** and **zero PSB** (`pillow-heif` is not needed).
+- **Implications for Phase 2:**
+  1. Exclude `*~lock~` by default; allow per-root directory excludes for software installers.
+  2. Phase 2c preview priority by impact: **fonts** (~50% of all files), **PDF/AI** via `pypdfium2` (~1,212 files), **PSD/PSDT** (~893 files), **Affinity `.af` (v3) + `.afdesign`**, **Procreate/brushset**, and **ZIP cover/listing** (reading central directory + single small preview entry only, never whole multi-GB archives).
+  3. Multiple archive backups and extracted copies coexist across folders — reinforces strict duplicate visibility without auto-merging.
 
 ## 10. Milestones
 

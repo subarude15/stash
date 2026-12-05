@@ -1,0 +1,26 @@
+# Copy to stash.toml (git-ignored) and edit roots for your environment.
+# Roots are read-only and configured ONLY here on the server.
+
+data_dir = "./data"
+cache_dir = "./data/cache"
+scan_interval_seconds = 0   # 0 disables periodic background scans; manual Rescan still works
+preview_workers = 2
+exclude = [
+  "@eaDir",
+  "#recycle",
+  "#snapshot",
+  ".git",
+  "node_modules",
+  "__MACOSX",
+  ".DS_Store",
+  "._*",
+  "Thumbs.db",
+  "desktop.ini",
+  "*~lock~",
+]
+
+[[roots]]
+name = "Fixture library"
+path = "./dev-library"
+display_path = "Fixture library"
+is_fixture = true
