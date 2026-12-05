@@ -2,7 +2,7 @@
 
 Canonical record of requirements, architecture, decisions, milestones and acceptance criteria. Keep it current. Rules for agents live in [AGENTS.md](AGENTS.md).
 
-**Status:** Phase 2b (Integrity) complete (2026-12-04). Next: Phase 2c (Previews: fonts, PDF/AI, PSD, Affinity, Procreate/brushsets, ZIP).
+**Status:** Phase 2c (Previews) implemented and verified on synthetic fixtures (2026-12-04); real-sample check awaits user-approved NAS files. Next: Phase 3 (Deploy).
 
 ## 1. Product
 
@@ -92,21 +92,21 @@ Automation writes kind, apps, title and suggested tags only while an item is `un
 
 Thumbnails are WebP in two sizes: about 480 px for the grid and about 1600 px for the inspector. They are contained, never cropped. Files without a preview get a styled type placeholder in the UI (icon and extension), so no placeholder images are generated.
 
-| Format | Approach | New dependency | Confidence |
+| Format | Approach | New dependency | Status / confidence |
 |---|---|---|---|
-| PNG, JPEG, WebP, GIF, TIFF, BMP | Pillow | Pillow | High (synthetic tests) |
-| HEIC | `pillow-heif`, **only if the audit shows HEIC** | conditional | High |
-| SVG | Not rasterized server-side. The browser renders the original in `<img>` (scripts are inert there; served with `CSP: sandbox`). Large files above a cap get a placeholder | none | High; very large SVG performance to check |
-| PDF; AI saved with PDF compatibility | `pypdfium2` page 1 (PDFium is heavily fuzzed; Apache/BSD license) | pypdfium2 (Phase 2) | High; AI files without PDF compatibility fall back to a placeholder |
-| PSD | Pillow merged composite (needs "maximize compatibility"); add `psd-tools` only if real files fail | none at first | Medium. PSB is not supported by Pillow |
-| `.procreate` | ZIP containing `QuickLook/Thumbnail.png` (stdlib `zipfile` + Pillow) | none | High (documented); verify on real file |
-| `.brushset` / `.brush` | ZIP with a `QuickLook/Thumbnail.png` per brush; strip of up to 4 on a dark background | none | Medium-high; verify |
-| `.afphoto`, `.afdesign`, `.afpub` | afphoto technique: Affinity embeds an uncompressed PNG preview; scan for PNG signatures and keep the largest by IHDR area, validated by Pillow | none (see decision D4) | Medium; afphoto is v0.1, 4 commits, 0 stars, Rust, tested on Photo 2 only. Affinity v3 files to be checked |
-| Fonts (TTF, OTF; WOFF/WOFF2 to test) | Pillow FreeType "Aa" + family-name specimen | none | High for TTF/OTF |
-| ZIP | List members (shown in inspector). Preview = cover/preview-named or largest image member, within size and ratio caps | none | High |
-| ABR, EPS, `.afbrushes`, RAR/7z, video | Placeholder. EPS is excluded on purpose: rendering it means running Ghostscript, which executes PostScript and has a CVE history | — | — |
+| PNG, JPEG, WebP, GIF, TIFF, BMP | Pillow (`ImageOps.exif_transpose`) | Pillow | Synthetic pass (Phase 1) |
+| HEIC | Not needed (`0` HEIC in NAS audit) | — | Skipped per audit |
+| SVG | Not rasterized server-side. Browser renders original in `<img>` (served with `CSP: sandbox`, capped at 5 MB) | none | Synthetic pass (Phase 1); real complex SVGs to check |
+| PDF; AI saved with PDF compatibility | `pypdfium2` page 1 (`%PDF-` check for `.ai`/`.ait`; legacy PostScript `.ai` returns `none` with no Ghostscript) | `pypdfium2>=4.30` (Phase 2c) | Synthetic pass (Phase 2c); verify on real `.pdf`/`.ai` |
+| PSD / PSDT | Pillow composite reader (needs "maximize compatibility"); add `psd-tools` only if real files fail | none | Synthetic pass (Phase 2c); verify compressed/complex real PSDs |
+| `.procreate`, `.brush` | ZIP central directory → `QuickLook/Thumbnail.png` / `.jpg` / `shape.png` / `grain.png` (in-memory, no disk extraction) | none | Synthetic pass (Phase 2c); verify on real file |
+| `.brushset` | ZIP central directory → up to 4 brush `QuickLook/Thumbnail.*` tiles on 2×2 dark contact sheet | none | Synthetic pass (Phase 2c); verify on real file |
+| `.af`, `.afphoto`, `.afdesign`, `.afpub` | `mmap` scan for largest embedded PNG (`IHDR`..`IEND`) validated by Pillow (D4; falls back to `none`) | none | Synthetic pass (Phase 2c); verify on real v2/v3 Affinity files |
+| Fonts (`ttf`, `otf`, `woff`) | Pillow FreeType `"Aa"` + alphabet + family specimen | none | Synthetic pass (Phase 2c) |
+| ZIP | Central-directory listing (`GET /api/items/{id}/members`, capped at 200 entries) + best cover/largest safe image entry | none | Synthetic pass (Phase 2c); multi-GB ZIPs exempt from whole-file size cap (central directory + 1 bounded entry only) |
+| ABR, EPS, `.afbrushes`, RAR/7z, video | Placeholder. EPS/PS excluded on purpose (never execute Ghostscript/PostScript) | — | — |
 
-**Hardening:** preview workers run with `RLIMIT_AS` and a CPU limit, a per-file timeout and a crash-means-`failed` policy. Pillow `MAX_IMAGE_PIXELS` is set explicitly. ZIP members are capped at 100 MB, compression ratio at 100:1, and the number of members inspected is capped. One bad file marks one item `failed`, and the scan continues.
+**Hardening:** preview workers run with `RLIMIT_AS` (768 MB, raised from 512 MB for PDFium) and `RLIMIT_CPU` (15 s), a 25 s per-file timeout, and crash-means-`failed`. Pillow `MAX_IMAGE_PIXELS` is capped at 40 MP; source files above 512 MB are skipped (except ZIP cover extraction). ZIP entries are never extracted to disk and are bounded to 1,000 scanned entries, 25 MB per image member, and a 100:1 compression ratio. One bad file marks one item `failed`, and the scan continues.
 
 ## 7. Workflows and UI
 
@@ -155,7 +155,7 @@ The audit decides preview priorities, rule-based classification keywords, pack p
 | **1 Vertical slice** | Config + roots; schema; scanner (walk, excludes, incremental by size+mtime, availability gate, missing marking, no symlinks); raster image thumbnails; FTS search; filters (kind, app, tag, ext, review, favorite, availability); item PATCH (single and bulk via one endpoint); inbox view; responsive shell, grid/list, density, inspector, tag editing; synthetic fixture generator; pytest for acceptance items marked ① | A fixture file is scanned, appears in the UI, is tagged and reviewed, and survives restart and rescan; verified in the browser at 390/820/1440 px; labelled "Fixture library" |
 | **2a Organize** | `groups` (collections, projects with status and roles, packs); bulk add/edit; deterministic rules (extension → kind/apps, folder and filename keywords → kind/tags as suggestions) | Grouping persists; bulk flows verified |
 | **2b Integrity** | Background hashing, duplicates filter, move reconciliation and possible-move prompts, safety valve, "forget" action, download, copy path, SQLite backup (`Connection.backup`) / validated restore, JSON metadata export | Acceptance items ② pass |
-| **2c Previews** | pypdfium2, Procreate/brushset, Affinity, PSD, fonts, ZIP, tested on **your approved real samples (kept local, never committed)** | Per-format pass/fail table recorded here |
+| **2c Previews** | pypdfium2 (`pypdfium2>=4.30`), Procreate/brushset, Affinity (`.af`/`.afdesign`/`.afphoto`/`.afpub`), PSD/PSDT, fonts (`ttf`/`otf`/`woff`), ZIP cover + central-directory listing; **synthetic tests pass**; needs check on 1–2 user-approved real samples per format | Per-format pass/fail recorded on real NAS samples |
 | **3 Deploy** | Dockerfile (multi-stage: node build → python slim), `compose.yaml` with `:ro` library mounts, `/data` volume, non-root UID with read-only library access, memory limit, healthcheck, auth + HTTPS via your existing remote access, backup/recovery docs | Running on the NAS **only after approval**; resource use measured |
 | **4 Daily use** | Chosen one at a time from observed friction: pack auto-detection, smart collections, custom covers, writable intake (upload to a separate intake root), reusable rules, optional Ollama enrichment, preferred versions, PWA polish, iOS share-sheet export | Per item |
 
@@ -189,6 +189,7 @@ The audit decides preview priorities, rule-based classification keywords, pack p
 - D7 No service worker, router or state library until a need shows up.
 - D8 (approved) Host on the DS723+ in Docker with read-only library mounts. The NUC is a fallback only.
 - D9 (approved) Remote access through the existing Cloudflare Tunnel plus Access (Google, owner only). No auth system of Stash's own.
+- D10 (`pypdfium2>=4.30`, Phase 2c) Added for safe, Ghostscript-free page-1 rasterization of `.pdf` and PDF-compatible `.ai`/`.ait` files (~1,212 files in the NAS audit), bounded inside `RLIMIT_AS` (768 MB) preview workers; legacy PostScript `.ai` falls back to `none`.
 
 ## 13. Risks / experiments
 

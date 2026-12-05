@@ -21,11 +21,13 @@ import {
   STATUSES,
   displayPathFor,
   downloadUrl,
+  fetchItemMembers,
   formatBytes,
   previewImageUrl,
   type GroupInfo,
   type Item,
   type PatchPayload,
+  type ZipMember,
 } from "./api.ts";
 
 interface Props {
@@ -69,6 +71,10 @@ export function Inspector({
   const [pickGroupId, setPickGroupId] = useState("");
   const [pickRole, setPickRole] = useState("");
   const [confirmForget, setConfirmForget] = useState(false);
+  const [members, setMembers] = useState<{ items: ZipMember[]; total: number } | null>(null);
+  const [membersLoading, setMembersLoading] = useState(false);
+
+  const isZipBased = ["zip", "procreate", "brush", "brushset"].includes(item.ext.toLowerCase());
 
   useEffect(() => {
     setTitle(item.title);
@@ -79,6 +85,29 @@ export function Inspector({
     setPickRole("");
     setConfirmForget(false);
   }, [item.id, item.title, item.notes]);
+
+  useEffect(() => {
+    setMembers(null);
+    if (!isZipBased || item.availability !== "present") {
+      setMembersLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setMembersLoading(true);
+    fetchItemMembers(item.id)
+      .then((res) => {
+        if (!cancelled) setMembers({ items: res.members, total: res.total });
+      })
+      .catch(() => {
+        if (!cancelled) setMembers(null);
+      })
+      .finally(() => {
+        if (!cancelled) setMembersLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [item.id, item.mtime_ns, item.availability, isZipBased]);
 
   const imgUrl = previewImageUrl(item, "l");
   const fullPath = displayPathFor(item);
@@ -518,6 +547,42 @@ export function Inspector({
             className="w-full rounded-md bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-500"
           />
         </div>
+
+        {/* Archive contents */}
+        {isZipBased && item.availability === "present" && (
+          <div className="border-t border-zinc-800 pt-4">
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+                Archive contents
+              </span>
+              {members && (
+                <span className="text-[11px] text-zinc-500">
+                  {members.total > members.items.length
+                    ? `${members.items.length} of ${members.total}`
+                    : `${members.total} ${members.total === 1 ? "entry" : "entries"}`}
+                </span>
+              )}
+            </div>
+            {membersLoading ? (
+              <p className="text-xs text-zinc-500">Reading archive...</p>
+            ) : members && members.items.length > 0 ? (
+              <div className="max-h-36 overflow-y-auto rounded-md bg-zinc-950 border border-zinc-800 divide-y divide-zinc-800/60">
+                {members.items.map((m, idx) => (
+                  <div key={`${m.name}-${idx}`} className="flex items-center justify-between gap-2 px-2 py-1 text-[11px]">
+                    <span className="truncate font-mono text-zinc-300" title={m.name}>
+                      {m.name}
+                    </span>
+                    {!m.is_dir && (
+                      <span className="shrink-0 text-zinc-500">{formatBytes(m.size)}</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-zinc-500">No entries listed.</p>
+            )}
+          </div>
+        )}
 
         {/* File facts & actions */}
         <div className="border-t border-zinc-800 pt-4 space-y-2.5 text-xs">

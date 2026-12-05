@@ -257,6 +257,16 @@ export function triggerScan(): Promise<{ status: string }> {
   return req("/api/scan", { method: "POST" });
 }
 
+export interface ZipMember {
+  name: string;
+  size: number;
+  is_dir: boolean;
+}
+
+export function fetchItemMembers(itemId: string): Promise<{ members: ZipMember[]; total: number }> {
+  return req(`/api/items/${itemId}/members`);
+}
+
 export const SVG_PREVIEW_CAP = 5 * 1024 * 1024;
 
 export function previewImageUrl(item: Item, size: "s" | "l"): string | null {

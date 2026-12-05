@@ -2,8 +2,10 @@
 """Generate a synthetic fixture creative library in ./dev-library and a local ./stash.toml (if missing)."""
 from __future__ import annotations
 
+import io
 import math
 import shutil
+import struct
 import zipfile
 from pathlib import Path
 from PIL import Image, ImageDraw
@@ -95,23 +97,93 @@ def main() -> None:
     _svg_badge(LIB / "Vectors/cricut_cut_label.svg", "CUT READY", "#f59e0b")
     _svg_badge(LIB / "Vectors/monogram_shield.svg", "SHIELD SVG", "#e4e4e7")
 
-    # Non-raster placeholders for Phase 1 (preview extractors arrive in Phase 2c)
-    for rel, content in [
-        ("Source/crest_master_v3.afdesign", b"\x00\xffKAplaceholder-afdesign"),
-        ("Source/ink_sketch_02.procreate", b"placeholder-procreate"),
-        ("Brushes/stipple_pack.brushset", b"placeholder-brushset"),
-        ("Source/poster_layers.psd", b"8BPSplaceholder"),
-        ("Fonts/CondensedDisplay.otf", b"OTTOplaceholder"),
-    ]:
+    def png_bytes(bg: tuple[int, int, int, int], fg: tuple[int, int, int], title: str, size=(600, 450)) -> bytes:
+        im = Image.new("RGBA", size, bg)
+        d = ImageDraw.Draw(im)
+        w, h = size
+        d.rectangle((24, 24, w - 24, h - 24), outline=fg, width=6)
+        d.text((w // 2, h // 2), title, fill=fg, anchor="mm")
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def write_rel(rel: str, data: bytes) -> None:
         p = LIB / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(content)
+        p.write_bytes(data)
+
+    # Affinity (.afdesign + v3 .af) with embedded PNG inside Affinity container
+    write_rel(
+        "Source/crest_master_v3.afdesign",
+        b"\x00\xffKA\x0b\x00\x00\x00nsrP" + png_bytes((24, 28, 34, 255), (245, 158, 11), "AFFINITY DESIGNER") + b"\x00" * 64,
+    )
+    write_rel(
+        "Source/badge_v3_doc.af",
+        b"\x00\xffKA\x0c\x00\x00\x00nsrP" + png_bytes((32, 26, 22, 255), (251, 191, 36), "AFFINITY V3 DOC") + b"\x00" * 64,
+    )
+
+    # Procreate document (ZIP with QuickLook/Thumbnail.png)
+    procreate_path = LIB / "Source/ink_sketch_02.procreate"
+    procreate_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(procreate_path, "w") as z:
+        z.writestr("Document.archive", b"bplist00synthetic-procreate")
+        z.writestr("QuickLook/Thumbnail.png", png_bytes((250, 248, 242, 255), (30, 30, 34), "PROCREATE SKETCH"))
+
+    # Procreate brushset (ZIP with numbered brush QuickLook/Thumbnail.png files)
+    brushset_path = LIB / "Brushes/stipple_pack.brushset"
+    brushset_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(brushset_path, "w") as z:
+        z.writestr("brushset.plist", b"plist-brushset")
+        for idx, label in enumerate(("STIPPLE 01", "DOT GRAIN", "INK BLEED", "DRY BRUSH")):
+            z.writestr(f"b{idx}/QuickLook/Thumbnail.png", png_bytes((28, 28, 32, 255), (245, 158, 11), label, size=(320, 180)))
+
+    # PSD uncompressed planar RGB composite
+    psd_w, psd_h = 640, 480
+    psd_im = Image.new("RGB", (psd_w, psd_h), (26, 29, 36))
+    psd_draw = ImageDraw.Draw(psd_im)
+    psd_draw.rectangle((40, 40, psd_w - 40, psd_h - 40), fill=(42, 46, 56), outline=(245, 158, 11), width=6)
+    psd_draw.text((psd_w // 2, psd_h // 2), "PSD COMPOSITE", fill=(244, 244, 245), anchor="mm")
+    psd_header = struct.pack(">4sH6sHIIHH", b"8BPS", 1, b"\x00" * 6, 3, psd_h, psd_w, 8, 3)
+    psd_planes = psd_im.getchannel("R").tobytes() + psd_im.getchannel("G").tobytes() + psd_im.getchannel("B").tobytes()
+    write_rel("Source/poster_layers.psd", psd_header + struct.pack(">IIIH", 0, 0, 0, 0) + psd_planes)
+
+    # Font specimen fixture (.otf)
+    font_dst = LIB / "Fonts/CondensedDisplay.otf"
+    font_dst.parent.mkdir(parents=True, exist_ok=True)
+    font_src = next(
+        (
+            p
+            for p in (
+                Path("/usr/share/fonts/opentype/tlwg/Loma.otf"),
+                Path("/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf"),
+                Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    if font_src:
+        shutil.copy2(font_src, font_dst)
+
+    # PDF & PDF-compatible AI fixtures
+    for rel, bg, fg, title in [
+        ("Print/brand_guidelines_p1.pdf", (245, 241, 232), (24, 24, 27), "BRAND SPEC PDF"),
+        ("Vectors/badge_vector_pdf.ai", (24, 24, 27), (245, 158, 11), "ILLUSTRATOR PDF"),
+    ]:
+        out = LIB / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        doc_im = Image.new("RGB", (600, 450), bg)
+        doc_d = ImageDraw.Draw(doc_im)
+        doc_d.rectangle((28, 28, 572, 422), outline=fg, width=6)
+        doc_d.text((300, 225), title, fill=fg, anchor="mm")
+        doc_im.save(out, format="PDF")
 
     zp = LIB / "Packs/halftone_starter_bundle.zip"
     zp.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zp, "w") as z:
         z.writestr("README.txt", "Synthetic starter bundle fixture\n")
         z.writestr("LICENSE.txt", "Synthetic test license\n")
+        z.writestr("preview.png", png_bytes((24, 24, 27, 255), (245, 158, 11), "HALFTONE BUNDLE"))
 
     cfg = REPO_ROOT / "stash.toml"
     if not cfg.exists():

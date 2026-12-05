@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.background import BackgroundTask
 
 from . import db
-from .previews import thumb_paths
+from .previews import list_zip_members, thumb_paths
 from .scanner import DEFAULT_EXCLUDES, scan_all
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -494,6 +495,18 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 "Content-Security-Policy": "sandbox",
             },
         )
+
+    @app.get("/api/items/{item_id}/members")
+    def get_item_members(item_id: str) -> dict[str, Any]:
+        with db_lock:
+            target, _ = _resolve_item_file(conn, item_id)
+        if target.suffix.lower().lstrip(".") not in {"zip", "procreate", "brush", "brushset"}:
+            raise HTTPException(status_code=400, detail="Not a ZIP-based archive")
+        try:
+            members, total = list_zip_members(target)
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise HTTPException(status_code=422, detail="Unable to read archive contents") from exc
+        return {"members": members, "total": total}
 
     if WEB_DIST.is_dir():
         assets_dir = WEB_DIST / "assets"

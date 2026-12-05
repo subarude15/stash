@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
+import shutil
+import struct
+import zipfile
 import zlib
 from pathlib import Path
 
@@ -443,6 +447,103 @@ def test_safety_valve_and_forget(tmp_path: Path) -> None:
         assert client.post("/api/items/forget", json={"ids": present_ids}).json()["forgotten"] == 0
         assert client.post("/api/items/forget", json={"ids": missing_ids}).json()["forgotten"] == 52
         assert client.get("/api/items").json()["total"] == 3
+
+
+def test_phase2c_previews_and_safety(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+
+    def png_bytes(color: tuple[int, int, int] = (245, 158, 11), size: tuple[int, int] = (120, 90)) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGBA", size, (*color, 255)).save(buf, format="PNG")
+        return buf.getvalue()
+
+    # PDF + PDF-compatible .ai + legacy PostScript .ai
+    Image.new("RGB", (200, 150), (240, 240, 235)).save(lib / "spec.pdf", format="PDF")
+    Image.new("RGB", (200, 150), (30, 30, 34)).save(lib / "vector_pdf.ai", format="PDF")
+    (lib / "legacy_ps.ai").write_bytes(b"%!PS-Adobe-3.0\n%%Title: Legacy\n")
+
+    # Uncompressed planar RGB PSD
+    w, h = 64, 48
+    psd_header = struct.pack(">4sH6sHIIHH", b"8BPS", 1, b"\x00" * 6, 3, h, w, 8, 3)
+    psd_planes = (b"\xf5" * (w * h)) + (b"\x9e" * (w * h)) + (b"\x0b" * (w * h))
+    (lib / "layers.psd").write_bytes(psd_header + struct.pack(">IIIH", 0, 0, 0, 0) + psd_planes)
+
+    # Affinity .afdesign + .af v3 (with PNG) and .af without PNG
+    (lib / "art.afdesign").write_bytes(b"\x00\xffKA\x0b\x00\x00\x00nsrP" + png_bytes((20, 80, 160)) + b"tail")
+    (lib / "v3.af").write_bytes(b"\x00\xffKA\x0c\x00\x00\x00nsrP" + png_bytes((160, 80, 20)) + b"tail")
+    (lib / "noprev.af").write_bytes(b"\x00\xffKAno-embedded-png-here")
+
+    # Procreate & Brushset
+    with zipfile.ZipFile(lib / "sketch.procreate", "w") as z:
+        z.writestr("Document.archive", b"dummy")
+        z.writestr("QuickLook/Thumbnail.png", png_bytes((220, 220, 210)))
+    with zipfile.ZipFile(lib / "pack.brushset", "w") as z:
+        for i in range(4):
+            z.writestr(f"b{i}/QuickLook/Thumbnail.png", png_bytes((40 + i * 30, 40, 60), (80, 50)))
+
+    # Font specimen (.otf)
+    font_src = next(
+        p
+        for p in (
+            Path("/usr/share/fonts/opentype/tlwg/Loma.otf"),
+            Path("/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        )
+        if p.is_file()
+    )
+    shutil.copy2(font_src, lib / f"display{font_src.suffix}")
+
+    # ZIP with valid cover + path traversal entry (must never be written to disk)
+    with zipfile.ZipFile(lib / "bundle.zip", "w") as z:
+        z.writestr("README.txt", "hello")
+        z.writestr("../../evil.png", png_bytes((255, 0, 0)))
+        z.writestr("cover.png", png_bytes((10, 120, 90)))
+
+    # ZIP compression ratio bomb (>100:1 ratio) must be skipped safely without crashing scan
+    with zipfile.ZipFile(lib / "bomb.zip", "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr("preview.png", b"\x00" * (200 * 1024))
+
+    cfg = _write_cfg(tmp_path, lib)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+        items = {i["rel_path"]: i for i in client.get("/api/items?limit=100").json()["items"]}
+
+        for ok_name in (
+            "spec.pdf",
+            "vector_pdf.ai",
+            "layers.psd",
+            "art.afdesign",
+            "v3.af",
+            "sketch.procreate",
+            "pack.brushset",
+            f"display{font_src.suffix}",
+            "bundle.zip",
+        ):
+            assert items[ok_name]["preview"] == "ok", f"expected preview=ok for {ok_name}, got {items[ok_name]}"
+            thumb_res = client.get(f"/api/items/{items[ok_name]['id']}/thumb/s")
+            assert thumb_res.status_code == 200
+            assert thumb_res.headers["content-type"].startswith("image/webp")
+
+        for none_name in ("legacy_ps.ai", "noprev.af", "bomb.zip"):
+            assert items[none_name]["preview"] == "none", f"expected preview=none for {none_name}"
+
+        # ZIP traversal entry never extracted anywhere under tmp_path
+        assert not (tmp_path / "evil.png").exists()
+        assert not any(p.name == "evil.png" for p in tmp_path.rglob("*"))
+
+        # Archive member inspection endpoint
+        members_res = client.get(f"/api/items/{items['bundle.zip']['id']}/members")
+        assert members_res.status_code == 200
+        body = members_res.json()
+        assert body["total"] == 3
+        names = {m["name"] for m in body["members"]}
+        assert "README.txt" in names and "cover.png" in names
+
+        # Non-ZIP item rejected with 400
+        assert client.get(f"/api/items/{items['layers.psd']['id']}/members").status_code == 400
+
 
 
 
