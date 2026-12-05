@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   CheckSquare,
+  Database,
   FolderKanban,
   FolderOpen,
   Grid2x2,
@@ -22,15 +23,19 @@ import {
 import {
   KINDS,
   addGroupItems,
+  confirmMissing,
   createGroup,
   deleteGroup,
   fetchItems,
   fetchState,
+  forgetItems,
   formatBytes,
   patchGroup,
   patchItems,
   previewImageUrl,
+  reconcileItem,
   removeGroupItems,
+  restoreDb,
   triggerScan,
   type AppState,
   type GroupType,
@@ -57,6 +62,7 @@ function queryFromUrl(): ItemQuery {
     review: p.get("review") ?? "",
     availability: p.get("availability") ?? "",
     group_id: p.get("group") ?? "",
+    duplicates: p.get("duplicates") === "true",
     sort: p.get("sort") ?? "recent",
   };
 }
@@ -72,6 +78,7 @@ function writeQueryToUrl(q: ItemQuery) {
   if (q.review) p.set("review", q.review);
   if (q.availability) p.set("availability", q.availability);
   if (q.group_id) p.set("group", q.group_id);
+  if (q.duplicates) p.set("duplicates", "true");
   if (q.sort !== "recent") p.set("sort", q.sort);
   const str = p.toString();
   const next = str ? `${window.location.pathname}?${str}` : window.location.pathname;
@@ -103,9 +110,11 @@ export default function App() {
   const [bulkTagInput, setBulkTagInput] = useState("");
   const [newCollectionName, setNewCollectionName] = useState("");
   const [showNewCollection, setShowNewCollection] = useState(false);
+  const [restoreStatus, setRestoreStatus] = useState<string | null>(null);
 
   const searchRef = useRef<HTMLInputElement>(null);
   const filterDialogRef = useRef<HTMLDialogElement>(null);
+  const backupDialogRef = useRef<HTMLDialogElement>(null);
   const slashGuardRef = useRef(0);
 
   const loadData = useCallback(async (q: ItemQuery, quiet = false) => {
@@ -232,6 +241,43 @@ export default function App() {
     [query, loadData]
   );
 
+  const handleReconcile = useCallback(
+    async (itemId: string, targetId: string | null) => {
+      try {
+        await reconcileItem(itemId, targetId);
+        await loadData(query, true);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to reconcile item");
+      }
+    },
+    [query, loadData]
+  );
+
+  const handleForget = useCallback(
+    async (ids: string[]) => {
+      try {
+        await forgetItems(ids);
+        setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
+        await loadData(query, true);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to forget item");
+      }
+    },
+    [query, loadData]
+  );
+
+  const handleConfirmMissing = useCallback(
+    async (rootId: number) => {
+      try {
+        await confirmMissing(rootId);
+        await loadData(query, true);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to confirm scan");
+      }
+    },
+    [query, loadData]
+  );
+
   const openGroup = useCallback((groupId: string) => {
     setSelectedIds([]);
     setQuery((p) => ({ ...p, group_id: groupId }));
@@ -316,6 +362,7 @@ export default function App() {
       review: "",
       availability: "",
       group_id: prev.group_id,
+      duplicates: false,
       sort: "recent",
     }));
   }
@@ -327,10 +374,12 @@ export default function App() {
     query.ext && { key: "ext", label: `Ext: ${query.ext}` },
     query.review && { key: "review", label: `Review: ${query.review}` },
     query.availability && { key: "availability", label: `Availability: ${query.availability}` },
+    query.duplicates && { key: "duplicates", label: "Duplicates only" },
   ].filter(Boolean) as { key: keyof ItemQuery; label: string }[];
 
   const hasFixtureRoot = appState?.roots.some((r) => r.is_fixture) ?? false;
   const unavailableRoots = appState?.roots.filter((r) => r.status === "unavailable") ?? [];
+  const attentionRoots = appState?.roots.filter((r) => r.status === "needs_attention") ?? [];
   const allTagNames = appState?.facets.tags.map((t) => t.name) ?? [];
 
   const filterSelects = (
@@ -615,16 +664,30 @@ export default function App() {
               </div>
             ))}
           </div>
-          <button
-            type="button"
-            onClick={() => void handleScan()}
-            disabled={appState?.scanning}
-            aria-label="Rescan libraries"
-            className="w-full flex items-center justify-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${appState?.scanning ? "animate-spin text-amber-400" : ""}`} />
-            <span className="hidden lg:inline">{appState?.scanning ? "Scanning..." : "Rescan"}</span>
-          </button>
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleScan()}
+              disabled={appState?.scanning}
+              aria-label="Rescan libraries"
+              className="flex-1 flex items-center justify-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${appState?.scanning ? "animate-spin text-amber-400" : ""}`} />
+              <span className="hidden lg:inline">{appState?.scanning ? "Scanning..." : "Rescan"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setRestoreStatus(null);
+                backupDialogRef.current?.showModal();
+              }}
+              aria-label="Backup and library tools"
+              title="Backup & integrity"
+              className="hidden lg:flex items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 p-2 text-zinc-300 hover:bg-zinc-800"
+            >
+              <Database className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -746,6 +809,20 @@ export default function App() {
           {/* Desktop/tablet filter bar */}
           <div className="hidden md:flex flex-wrap items-center gap-2">
             {filterSelects}
+            {(appState?.counts.duplicates ?? 0) > 0 && (
+              <button
+                type="button"
+                onClick={() => setQuery((p) => ({ ...p, duplicates: !p.duplicates }))}
+                aria-pressed={query.duplicates}
+                className={`rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
+                  query.duplicates
+                    ? "border-amber-500 bg-amber-500/15 text-amber-300"
+                    : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                }`}
+              >
+                Duplicates ({appState!.counts.duplicates})
+              </button>
+            )}
             <span className="ml-auto text-xs text-zinc-500 tabular-nums">
               {total} {total === 1 ? "item" : "items"}
             </span>
@@ -758,7 +835,9 @@ export default function App() {
                 <button
                   key={f.key}
                   type="button"
-                  onClick={() => setQuery((p) => ({ ...p, [f.key]: "" }))}
+                  onClick={() =>
+                    setQuery((p) => ({ ...p, [f.key]: f.key === "duplicates" ? false : "" }))
+                  }
                   className="inline-flex items-center gap-1 rounded-full bg-zinc-800 px-2.5 py-0.5 text-xs text-zinc-200 hover:bg-zinc-700"
                 >
                   {f.label}
@@ -782,6 +861,26 @@ export default function App() {
             </span>
           </div>
         )}
+        {attentionRoots.map((r) => (
+          <div
+            key={r.id}
+            className="flex flex-wrap items-center justify-between gap-2 bg-amber-500/15 border-b border-amber-500/40 px-4 py-2 text-xs text-amber-100"
+          >
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+              <span>
+                <strong>{r.name}:</strong> {r.scan_error || "Many files missing; confirm before marking missing."}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleConfirmMissing(r.id)}
+              className="rounded bg-amber-500 px-2.5 py-1 text-[11px] font-medium text-zinc-950 hover:bg-amber-400"
+            >
+              Confirm mark missing
+            </button>
+          </div>
+        ))}
         {error && (
           <div className="flex items-center justify-between bg-red-500/15 border-b border-red-500/30 px-4 py-2 text-xs text-red-200">
             <span>{error}</span>
@@ -914,6 +1013,11 @@ export default function App() {
                               {item.availability}
                             </span>
                           )}
+                          {item.availability === "present" && item.reconcile_candidates.length > 0 && (
+                            <span className="absolute bottom-1.5 left-1.5 rounded bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-950">
+                              Possible move
+                            </span>
+                          )}
                         </div>
 
                         <div className="px-2.5 py-2 flex items-center justify-between gap-2">
@@ -1004,6 +1108,8 @@ export default function App() {
             onAddGroup={handleAddGroupItems}
             onRemoveGroup={handleRemoveGroupItems}
             onOpenGroup={(gid) => setQuery((p) => ({ ...p, view: "library", group_id: gid }))}
+            onReconcile={handleReconcile}
+            onForget={handleForget}
           />
         </div>
       )}
@@ -1027,6 +1133,8 @@ export default function App() {
                 setInspectorOpen(false);
                 setQuery((p) => ({ ...p, view: "library", group_id: gid }));
               }}
+              onReconcile={handleReconcile}
+              onForget={handleForget}
             />
           </div>
         </div>
@@ -1191,6 +1299,23 @@ export default function App() {
             </span>
             <span className="tabular-nums text-zinc-400">{appState?.counts.favorites ?? 0}</span>
           </button>
+          {(appState?.counts.duplicates ?? 0) > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setQuery((p) => ({ ...p, duplicates: !p.duplicates }));
+                filterDialogRef.current?.close();
+              }}
+              className={`flex items-center justify-between rounded-md border px-2.5 py-2 text-xs ${
+                query.duplicates
+                  ? "border-amber-500 bg-amber-500/15 text-amber-300"
+                  : "border-zinc-800 bg-zinc-900 text-zinc-200"
+              }`}
+            >
+              <span>Duplicates only</span>
+              <span className="tabular-nums text-zinc-400">{appState?.counts.duplicates}</span>
+            </button>
+          )}
           {(appState?.groups.length ?? 0) > 0 && (
             <select
               aria-label="Filter by collection or group"
@@ -1226,6 +1351,83 @@ export default function App() {
           >
             Done
           </button>
+        </div>
+      </dialog>
+
+      {/* Native <dialog> Backup, restore & integrity tools */}
+      <dialog
+        ref={backupDialogRef}
+        className="m-auto w-[92vw] max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-4 text-zinc-100"
+      >
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="text-sm font-medium">Backup &amp; library integrity</h2>
+          <button
+            type="button"
+            onClick={() => backupDialogRef.current?.close()}
+            aria-label="Close backup dialog"
+            className="p-1.5 text-zinc-400 hover:text-zinc-100"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="space-y-4 text-xs">
+          <div className="grid grid-cols-3 gap-2 rounded-lg bg-zinc-900 border border-zinc-800 p-2.5 text-center">
+            <div>
+              <div className="text-zinc-400">Duplicates</div>
+              <div className="font-semibold text-zinc-100 tabular-nums">{appState?.counts.duplicates ?? 0}</div>
+            </div>
+            <div>
+              <div className="text-zinc-400">Missing</div>
+              <div className="font-semibold text-zinc-100 tabular-nums">{appState?.counts.missing ?? 0}</div>
+            </div>
+            <div>
+              <div className="text-zinc-400">Inaccessible</div>
+              <div className="font-semibold text-zinc-100 tabular-nums">{appState?.counts.inaccessible ?? 0}</div>
+            </div>
+          </div>
+
+          <div className="flex gap-2">
+            <a
+              href="/api/backup/db"
+              download
+              className="flex-1 text-center rounded-lg bg-zinc-800 py-2 font-medium text-zinc-100 hover:bg-zinc-700"
+            >
+              Download SQLite backup
+            </a>
+            <a
+              href="/api/backup/json"
+              download
+              className="flex-1 text-center rounded-lg bg-zinc-800 py-2 font-medium text-zinc-100 hover:bg-zinc-700"
+            >
+              Export JSON metadata
+            </a>
+          </div>
+
+          <div className="border-t border-zinc-800 pt-3 space-y-2">
+            <label htmlFor="restore-db-input" className="block font-medium text-zinc-300">
+              Restore SQLite backup
+            </label>
+            <input
+              id="restore-db-input"
+              type="file"
+              accept=".db,.sqlite,.sqlite3"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (!f) return;
+                setRestoreStatus("Validating and restoring...");
+                void restoreDb(f)
+                  .then(() => {
+                    setRestoreStatus("Backup restored cleanly.");
+                    void loadData(query, true);
+                  })
+                  .catch((err) => {
+                    setRestoreStatus(err instanceof Error ? err.message : "Restore failed");
+                  });
+              }}
+              className="block w-full text-xs text-zinc-400 file:mr-3 file:rounded-md file:border-0 file:bg-zinc-800 file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-zinc-200 hover:file:bg-zinc-700"
+            />
+            {restoreStatus && <p className="text-amber-300">{restoreStatus}</p>}
+          </div>
         </div>
       </dialog>
     </div>

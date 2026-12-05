@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
+import time
+import uuid
 from typing import Any
 
-import uuid
-
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 ALLOWED_REVIEWS = {"unreviewed", "reviewed", "deferred"}
 ALLOWED_STATUSES = {"", "concept", "active", "finished", "abandoned"}
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS items (
     preview TEXT NOT NULL DEFAULT 'pending',
     preview_w INTEGER,
     preview_h INTEGER,
+    reconcile_hint TEXT NOT NULL DEFAULT '',
     first_seen REAL NOT NULL,
     last_seen REAL NOT NULL,
     UNIQUE(root_id, rel_path)
@@ -119,6 +121,11 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.executescript(SCHEMA_SQL)
     if ver < 2:
         conn.executescript(SCHEMA_V2_SQL)
+    if ver < 3:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(items)")}
+        if "reconcile_hint" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN reconcile_hint TEXT NOT NULL DEFAULT ''")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_hash ON items(hash)")
     if ver < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
@@ -212,6 +219,26 @@ def _hydrate_items(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[di
         groups_map[r["item_id"]].append(
             {"id": r["id"], "type": r["type"], "name": r["name"], "role": r["role"]}
         )
+    cand_ids: set[str] = set()
+    parsed_hints: dict[str, list[str]] = {}
+    for r in rows:
+        hint = r["reconcile_hint"] if "reconcile_hint" in r.keys() else ""
+        if hint:
+            try:
+                cids = [str(x) for x in json.loads(hint)]
+                parsed_hints[r["id"]] = cids
+                cand_ids.update(cids)
+            except (ValueError, TypeError):
+                pass
+    cands_by_id: dict[str, dict[str, Any]] = {}
+    if cand_ids:
+        cph = ",".join("?" * len(cand_ids))
+        for cr in conn.execute(
+            f"SELECT id, rel_path, title, kind, availability, review FROM items WHERE id IN ({cph})",
+            list(cand_ids),
+        ):
+            cands_by_id[cr["id"]] = dict(cr)
+
     out = []
     for r in rows:
         d = dict(r)
@@ -220,6 +247,9 @@ def _hydrate_items(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[di
         d["apps"] = apps_map[d["id"]]
         d["tags"] = tags_map[d["id"]]
         d["groups"] = groups_map[d["id"]]
+        d["reconcile_candidates"] = [
+            cands_by_id[cid] for cid in parsed_hints.get(d["id"], []) if cid in cands_by_id
+        ]
         out.append(d)
     return out
 
@@ -259,6 +289,7 @@ def list_items(
     availability: str = "",
     root_id: int | None = None,
     group_id: str = "",
+    duplicates: bool = False,
     sort: str = "recent",
     limit: int = 120,
     offset: int = 0,
@@ -274,7 +305,7 @@ def list_items(
         params.append(fts)
 
     if view == "inbox":
-        where.append("i.review = 'unreviewed'")
+        where.append("(i.review = 'unreviewed' OR i.reconcile_hint != '')")
     elif view == "ideas":
         where.append("(i.kind IN ('reference', 'screenshot') OR i.status = 'concept')")
     elif view == "favorites":
@@ -301,6 +332,11 @@ def list_items(
     if group_id:
         where.append("EXISTS (SELECT 1 FROM group_items gi WHERE gi.item_id = i.id AND gi.group_id = ?)")
         params.append(group_id)
+    if duplicates:
+        where.append(
+            "i.hash IS NOT NULL AND i.availability = 'present' AND EXISTS ("
+            "SELECT 1 FROM items i2 WHERE i2.hash = i.hash AND i2.availability = 'present' AND i2.id != i.id)"
+        )
     if app:
         where.append("EXISTS (SELECT 1 FROM item_apps ia WHERE ia.item_id = i.id AND ia.app = ?)")
         params.append(app)
@@ -314,11 +350,15 @@ def list_items(
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
     total = conn.execute(f"SELECT COUNT(*) FROM items i {joins} {where_sql}", params).fetchone()[0]
 
-    order = {
-        "recent": "i.mtime_ns DESC, i.rel_path ASC",
-        "name": "i.title COLLATE NOCASE ASC, i.rel_path ASC",
-        "size": "i.size DESC, i.rel_path ASC",
-    }.get(sort, "i.mtime_ns DESC, i.rel_path ASC")
+    order = (
+        "i.hash ASC, i.rel_path ASC"
+        if duplicates
+        else {
+            "recent": "i.mtime_ns DESC, i.rel_path ASC",
+            "name": "i.title COLLATE NOCASE ASC, i.rel_path ASC",
+            "size": "i.size DESC, i.rel_path ASC",
+        }.get(sort, "i.mtime_ns DESC, i.rel_path ASC")
+    )
 
     rows = conn.execute(
         f"""
@@ -422,11 +462,14 @@ def get_state(conn: sqlite3.Connection, scanning: bool) -> dict[str, Any]:
             """
             SELECT
                 COUNT(*) AS total,
-                SUM(CASE WHEN review = 'unreviewed' THEN 1 ELSE 0 END) AS inbox,
+                SUM(CASE WHEN review = 'unreviewed' OR reconcile_hint != '' THEN 1 ELSE 0 END) AS inbox,
                 SUM(CASE WHEN kind IN ('reference', 'screenshot') OR status = 'concept' THEN 1 ELSE 0 END) AS ideas,
                 SUM(CASE WHEN favorite = 1 THEN 1 ELSE 0 END) AS favorites,
                 SUM(CASE WHEN availability = 'missing' THEN 1 ELSE 0 END) AS missing,
-                SUM(CASE WHEN availability = 'inaccessible' THEN 1 ELSE 0 END) AS inaccessible
+                SUM(CASE WHEN availability = 'inaccessible' THEN 1 ELSE 0 END) AS inaccessible,
+                SUM(CASE WHEN hash IS NOT NULL AND availability = 'present' AND EXISTS (
+                    SELECT 1 FROM items i2 WHERE i2.hash = items.hash AND i2.availability = 'present' AND i2.id != items.id
+                ) THEN 1 ELSE 0 END) AS duplicates
             FROM items
             """
         ).fetchone()
@@ -565,4 +608,129 @@ def remove_group_items(conn: sqlite3.Connection, group_id: str, item_ids: list[s
         )
         conn.commit()
     return get_group(conn, group_id)
+
+
+def _prune_reconcile_hints(conn: sqlite3.Connection, removed_ids: set[str]) -> None:
+    for hr in conn.execute("SELECT id, reconcile_hint FROM items WHERE reconcile_hint != ''").fetchall():
+        try:
+            cids = [c for c in json.loads(hr["reconcile_hint"]) if c not in removed_ids]
+            conn.execute(
+                "UPDATE items SET reconcile_hint = ? WHERE id = ?",
+                (json.dumps(cids) if cids else "", hr["id"]),
+            )
+        except (ValueError, TypeError):
+            pass
+
+
+def forget_items(conn: sqlite3.Connection, ids: list[str]) -> int:
+    """Explicitly delete non-present catalog rows (missing or inaccessible). Never deletes source files."""
+    if not ids:
+        return 0
+    ph = ",".join("?" * len(ids))
+    rows = conn.execute(
+        f"SELECT id, rowid, availability FROM items WHERE id IN ({ph})",
+        ids,
+    ).fetchall()
+    eligible = [r for r in rows if r["availability"] != "present"]
+    if not eligible:
+        return 0
+    for r in eligible:
+        conn.execute("DELETE FROM items_fts WHERE rowid = ?", (r["rowid"],))
+    eph = ",".join("?" * len(eligible))
+    eids = [r["id"] for r in eligible]
+    conn.execute(f"DELETE FROM items WHERE id IN ({eph})", eids)
+    _prune_reconcile_hints(conn, set(eids))
+    conn.commit()
+    return len(eligible)
+
+
+def reconcile_item(conn: sqlite3.Connection, item_id: str, target_id: str | None) -> dict[str, Any] | None:
+    """Resolve an ambiguous move: keep separate (target_id=None) or merge metadata from target_id."""
+    if not conn.execute("SELECT 1 FROM items WHERE id = ?", (item_id,)).fetchone():
+        return None
+    if not target_id:
+        conn.execute("UPDATE items SET reconcile_hint = '' WHERE id = ?", (item_id,))
+        conn.commit()
+        return get_item(conn, item_id)
+
+    src = conn.execute("SELECT rowid, * FROM items WHERE id = ?", (target_id,)).fetchone()
+    if not src or src["id"] == item_id:
+        return None
+
+    conn.execute(
+        """
+        UPDATE items
+        SET kind = ?, title = ?, notes = ?, status = ?, favorite = ?, review = ?, reconcile_hint = ''
+        WHERE id = ?
+        """,
+        (src["kind"], src["title"], src["notes"], src["status"], src["favorite"], src["review"], item_id),
+    )
+    apps = [r["app"] for r in conn.execute("SELECT app FROM item_apps WHERE item_id = ?", (target_id,))]
+    if apps:
+        conn.execute("DELETE FROM item_apps WHERE item_id = ?", (item_id,))
+        conn.executemany(
+            "INSERT OR IGNORE INTO item_apps(item_id, app) VALUES (?, ?)",
+            [(item_id, a) for a in apps],
+        )
+    tids = [r["tag_id"] for r in conn.execute("SELECT tag_id FROM item_tags WHERE item_id = ?", (target_id,))]
+    if tids:
+        conn.executemany(
+            "INSERT OR IGNORE INTO item_tags(item_id, tag_id) VALUES (?, ?)",
+            [(item_id, tid) for tid in tids],
+        )
+    groups = conn.execute("SELECT group_id, role FROM group_items WHERE item_id = ?", (target_id,)).fetchall()
+    if groups:
+        conn.executemany(
+            "INSERT OR IGNORE INTO group_items(group_id, item_id, role) VALUES (?, ?, ?)",
+            [(g["group_id"], item_id, g["role"]) for g in groups],
+        )
+    conn.execute("DELETE FROM items_fts WHERE rowid = ?", (src["rowid"],))
+    conn.execute("DELETE FROM items WHERE id = ?", (target_id,))
+    _prune_reconcile_hints(conn, {target_id})
+    sync_fts(conn, item_id)
+    conn.commit()
+    return get_item(conn, item_id)
+
+
+def export_metadata(conn: sqlite3.Connection) -> dict[str, Any]:
+    roots = [dict(r) for r in conn.execute("SELECT * FROM roots ORDER BY id")]
+    groups = list_groups(conn)
+    rows = conn.execute(
+        """
+        SELECT i.*, r.name AS root_name, r.display_path AS root_display_path, r.is_fixture AS is_fixture
+        FROM items i JOIN roots r ON r.id = i.root_id
+        ORDER BY i.root_id, i.rel_path
+        """
+    ).fetchall()
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "exported_at": time.time(),
+        "roots": roots,
+        "groups": groups,
+        "items": _hydrate_items(conn, rows),
+    }
+
+
+def validate_and_restore_db(live_conn: sqlite3.Connection, src_path: str | os.PathLike[str]) -> None:
+    """Validate an uploaded SQLite database and restore it into live_conn via sqlite3.Connection.backup."""
+    src = sqlite3.connect(str(src_path), timeout=10.0)
+    try:
+        src.row_factory = sqlite3.Row
+        chk = src.execute("PRAGMA quick_check").fetchone()[0]
+        if chk != "ok":
+            raise ValueError(f"SQLite integrity check failed: {chk}")
+        ver = src.execute("PRAGMA user_version").fetchone()[0]
+        if ver < 1:
+            raise ValueError("Uploaded database has no Stash schema version")
+        tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        required = {"roots", "items", "item_apps", "tags", "item_tags", "items_fts"}
+        missing = required - tables
+        if missing:
+            raise ValueError(f"Uploaded database is missing required tables: {', '.join(sorted(missing))}")
+        init_db(src)
+        src.backup(live_conn)
+        live_conn.commit()
+    finally:
+        src.close()
+
 

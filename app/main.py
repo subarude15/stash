@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
+import tempfile
 import threading
 import time
 import tomllib
@@ -8,10 +11,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
+from starlette.background import BackgroundTask
 
 from . import db
 from .previews import thumb_paths
@@ -165,6 +169,14 @@ class GroupItemsRequest(BaseModel):
         return v
 
 
+class ForgetRequest(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=2000)
+
+
+class ReconcileRequest(BaseModel):
+    target_id: str | None = None
+
+
 def _resolve_item_file(conn: Any, item_id: str) -> tuple[Path, str]:
     row = conn.execute(
         """
@@ -209,13 +221,19 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
     db.init_db(conn)
     db.sync_roots(conn, cfg["roots"])
 
-    def run_scan_sync() -> list[dict[str, Any]]:
+    def run_scan_sync(confirm_missing_root_id: int | None = None) -> list[dict[str, Any]]:
         if not scan_lock.acquire(blocking=False):
             return []
         state["scanning"] = True
         scan_conn = db.connect(cfg["db_path"])
         try:
-            return scan_all(scan_conn, cfg["exclude"], cfg["cache_dir"], workers=cfg["preview_workers"])
+            return scan_all(
+                scan_conn,
+                cfg["exclude"],
+                cfg["cache_dir"],
+                workers=cfg["preview_workers"],
+                confirm_missing_root_id=confirm_missing_root_id,
+            )
         finally:
             scan_conn.close()
             state["scanning"] = False
@@ -261,6 +279,17 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
         threading.Thread(target=run_scan_sync, daemon=True).start()
         return {"status": "started"}
 
+    @app.post("/api/roots/{root_id}/confirm-missing", status_code=202)
+    def confirm_missing(root_id: int) -> dict[str, Any]:
+        if state["scanning"]:
+            return {"status": "already_scanning"}
+        with db_lock:
+            exists = conn.execute("SELECT 1 FROM roots WHERE id = ?", (root_id,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Root not found")
+        threading.Thread(target=run_scan_sync, kwargs={"confirm_missing_root_id": root_id}, daemon=True).start()
+        return {"status": "started"}
+
     @app.get("/api/items")
     def list_items(
         view: str = "library",
@@ -274,6 +303,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
         availability: str = "",
         root_id: int | None = None,
         group_id: str = "",
+        duplicates: bool = False,
         sort: str = "recent",
         limit: int = Query(120, ge=1, le=500),
         offset: int = Query(0, ge=0),
@@ -292,6 +322,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 availability=availability,
                 root_id=root_id,
                 group_id=group_id,
+                duplicates=duplicates,
                 sort=sort,
                 limit=limit,
                 offset=offset,
@@ -314,6 +345,76 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
         if not updated:
             raise HTTPException(status_code=404, detail="No matching items")
         return {"items": updated}
+
+    @app.post("/api/items/forget")
+    def forget_items(payload: ForgetRequest) -> dict[str, int]:
+        with db_lock:
+            forgotten = db.forget_items(conn, payload.ids)
+        return {"forgotten": forgotten}
+
+    @app.post("/api/items/{item_id}/reconcile")
+    def reconcile_item(item_id: str, payload: ReconcileRequest) -> dict[str, Any]:
+        with db_lock:
+            item = db.reconcile_item(conn, item_id, payload.target_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="Item or merge target not found")
+        return item
+
+    @app.get("/api/backup/db")
+    def backup_db() -> FileResponse:
+        fd, tmp_name = tempfile.mkstemp(prefix="stash-backup-", suffix=".db")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with db_lock:
+                dst = sqlite3.connect(str(tmp_path))
+                try:
+                    conn.backup(dst)
+                finally:
+                    dst.close()
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return FileResponse(
+            tmp_path,
+            media_type="application/x-sqlite3",
+            filename="stash-backup.db",
+            headers={"Content-Disposition": 'attachment; filename="stash-backup.db"'},
+            background=BackgroundTask(lambda: tmp_path.unlink(missing_ok=True)),
+        )
+
+    @app.get("/api/backup/json")
+    def backup_json() -> Response:
+        with db_lock:
+            data = db.export_metadata(conn)
+        return Response(
+            content=json.dumps(data, indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="stash-metadata.json"'},
+        )
+
+    @app.post("/api/restore/db")
+    async def restore_db(request: Request) -> dict[str, str]:
+        raw = await request.body()
+        if not raw or len(raw) > 200 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="Backup file empty or exceeds 200 MB cap")
+        if not raw.startswith(b"SQLite format 3\x00"):
+            raise HTTPException(status_code=400, detail="File is not a valid SQLite database")
+        fd, tmp_name = tempfile.mkstemp(prefix="stash-restore-", suffix=".db")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            tmp_path.write_bytes(raw)
+            with scan_lock:
+                with db_lock:
+                    try:
+                        db.validate_and_restore_db(conn, tmp_path)
+                    except (sqlite3.DatabaseError, ValueError) as exc:
+                        raise HTTPException(status_code=400, detail=str(exc))
+                    db.sync_roots(conn, cfg["roots"])
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        return {"status": "restored"}
 
     @app.post("/api/groups", status_code=201)
     def create_group(payload: CreateGroupRequest) -> dict[str, Any]:

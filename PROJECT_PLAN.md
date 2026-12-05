@@ -2,7 +2,7 @@
 
 Canonical record of requirements, architecture, decisions, milestones and acceptance criteria. Keep it current. Rules for agents live in [AGENTS.md](AGENTS.md).
 
-**Status:** Phase 2a (Organize) complete (2026-12-04). Next: Phase 2b (Integrity: hashing, duplicates, move reconciliation, safety valve, backup/restore).
+**Status:** Phase 2b (Integrity) complete (2026-12-04). Next: Phase 2c (Previews: fonts, PDF/AI, PSD, Affinity, Procreate/brushsets, ZIP).
 
 ## 1. Product
 

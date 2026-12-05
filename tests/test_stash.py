@@ -335,3 +335,114 @@ def test_groups_projects_packs_and_rules(tmp_path: Path) -> None:
         assert "Starter Kit" not in names
 
 
+def test_phase2b_moves_duplicates_reconcile_and_backup(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    (lib / "A").mkdir(parents=True)
+    (lib / "B").mkdir(parents=True)
+    p1 = lib / "A" / "unique_art.png"
+    p2 = lib / "A" / "dup_art.png"
+    p3 = lib / "B" / "dup_copy.png"
+    Image.new("RGB", (64, 64), (11, 22, 33)).save(p1, format="PNG")
+    Image.new("RGB", (72, 72), (200, 100, 50)).save(p2, format="PNG")
+    p3.write_bytes(p2.read_bytes())  # exact duplicate at separate path
+
+    cfg = _write_cfg(tmp_path, lib)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+        by_path = {i["rel_path"]: i for i in client.get("/api/items").json()["items"]}
+        assert len(by_path) == 3
+
+        # Duplicate detection keeps both items & reports both under duplicates=true
+        dups = client.get("/api/items?duplicates=true").json()
+        assert dups["total"] == 2
+        assert client.get("/api/state").json()["counts"]["duplicates"] == 2
+
+        # Tag unique_art, mark reviewed, add to a collection, then move it to B/moved_art.png
+        uid = by_path["A/unique_art.png"]["id"]
+        col = client.post("/api/groups", json={"type": "collection", "name": "Keep"}).json()
+        client.patch("/api/items", json={"ids": [uid], "review": "reviewed", "set_tags": ["moved-ok"]})
+        client.post(f"/api/groups/{col['id']}/items", json={"item_ids": [uid]})
+
+        p1.rename(lib / "B" / "moved_art.png")
+        res = app.state.run_scan_sync()
+        assert res[0]["moved"] == 1
+        moved_item = client.get(f"/api/items/{uid}").json()
+        assert moved_item["rel_path"] == "B/moved_art.png"
+        assert moved_item["availability"] == "present"
+        assert moved_item["tags"] == ["moved-ok"]
+        assert moved_item["groups"][0]["name"] == "Keep"
+
+        # Ambiguous move: remove p2 and p3, create 1 new file with their hash -> must NOT merge silently
+        dup_bytes = p2.read_bytes()
+        dup_id_1 = by_path["A/dup_art.png"]["id"]
+        client.patch("/api/items", json={"ids": [dup_id_1], "review": "reviewed", "set_tags": ["from-old"]})
+        p2.unlink()
+        p3.unlink()
+        (lib / "B" / "reappeared.png").write_bytes(dup_bytes)
+        app.state.run_scan_sync()
+
+        inbox = client.get("/api/items?view=inbox").json()["items"]
+        reappeared = next(i for i in inbox if i["rel_path"] == "B/reappeared.png")
+        assert reappeared["id"] != dup_id_1
+        assert len(reappeared["reconcile_candidates"]) == 2
+
+        # Reconcile by merging metadata from dup_id_1
+        merged = client.post(f"/api/items/{reappeared['id']}/reconcile", json={"target_id": dup_id_1}).json()
+        assert merged["tags"] == ["from-old"]
+        assert merged["reconcile_candidates"] == []
+        assert client.get(f"/api/items/{dup_id_1}").status_code == 404
+
+        # Export DB & JSON backups
+        db_backup = client.get("/api/backup/db")
+        assert db_backup.status_code == 200
+        assert db_backup.content.startswith(b"SQLite format 3\x00")
+        json_backup = client.get("/api/backup/json")
+        assert json_backup.status_code == 200
+        assert json_backup.json()["groups"][0]["name"] == "Keep"
+
+        # Reject invalid restore payload
+        assert client.post("/api/restore/db", content=b"not-a-db").status_code == 400
+
+        # Mutate catalog (delete collection), then restore DB backup -> collection returns!
+        client.delete(f"/api/groups/{col['id']}")
+        assert client.get("/api/state").json()["groups"] == []
+        assert client.post("/api/restore/db", content=db_backup.content).status_code == 200
+        assert client.get("/api/state").json()["groups"][0]["name"] == "Keep"
+
+
+def test_safety_valve_and_forget(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for idx in range(55):
+        (lib / f"f_{idx:02d}.txt").write_text(f"file {idx}", encoding="utf-8")
+
+    cfg = _write_cfg(tmp_path, lib)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+        assert client.get("/api/items").json()["total"] == 55
+
+        # Delete 52 files (> 50 and > 25%) -> safety valve triggers; nothing marked missing yet
+        for idx in range(52):
+            (lib / f"f_{idx:02d}.txt").unlink()
+        res = app.state.run_scan_sync()
+        assert res[0]["status"] == "needs_attention"
+        st = client.get("/api/state").json()
+        assert st["roots"][0]["status"] == "needs_attention"
+        assert st["counts"]["missing"] == 0
+
+        # Confirm missing -> items marked missing; present items cannot be forgotten
+        root_id = st["roots"][0]["id"]
+        res2 = app.state.run_scan_sync(confirm_missing_root_id=root_id)
+        assert res2[0]["status"] == "ok"
+        assert res2[0]["missing"] == 52
+        all_items = client.get("/api/items?limit=100").json()["items"]
+        present_ids = [i["id"] for i in all_items if i["availability"] == "present"]
+        missing_ids = [i["id"] for i in all_items if i["availability"] == "missing"]
+        assert client.post("/api/items/forget", json={"ids": present_ids}).json()["forgotten"] == 0
+        assert client.post("/api/items/forget", json={"ids": missing_ids}).json()["forgotten"] == 52
+        assert client.get("/api/items").json()["total"] == 3
+
+
+

@@ -52,6 +52,15 @@ export interface GroupInfo {
   created: number;
 }
 
+export interface ReconcileCandidate {
+  id: string;
+  rel_path: string;
+  title: string;
+  kind: string;
+  availability: string;
+  review: string;
+}
+
 export interface Item {
   id: string;
   root_id: number;
@@ -75,6 +84,7 @@ export interface Item {
   apps: string[];
   tags: string[];
   groups: ItemGroupRef[];
+  reconcile_candidates: ReconcileCandidate[];
 }
 
 export interface RootInfo {
@@ -99,6 +109,7 @@ export interface AppState {
     favorites: number;
     missing: number;
     inaccessible: number;
+    duplicates: number;
   };
   facets: {
     kinds: string[];
@@ -119,6 +130,7 @@ export interface ItemQuery {
   review: string;
   availability: string;
   group_id: string;
+  duplicates: boolean;
   sort: string;
 }
 
@@ -159,6 +171,7 @@ export function fetchItems(query: ItemQuery, limit = 200, offset = 0): Promise<{
   if (query.review) p.set("review", query.review);
   if (query.availability) p.set("availability", query.availability);
   if (query.group_id) p.set("group_id", query.group_id);
+  if (query.duplicates) p.set("duplicates", "true");
   if (query.sort) p.set("sort", query.sort);
   p.set("limit", String(limit));
   p.set("offset", String(offset));
@@ -209,6 +222,34 @@ export function removeGroupItems(groupId: string, itemIds: string[]): Promise<Gr
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ item_ids: itemIds }),
+  });
+}
+
+export function confirmMissing(rootId: number): Promise<{ status: string }> {
+  return req(`/api/roots/${rootId}/confirm-missing`, { method: "POST" });
+}
+
+export function forgetItems(ids: string[]): Promise<{ forgotten: number }> {
+  return req("/api/items/forget", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ids }),
+  });
+}
+
+export function reconcileItem(itemId: string, targetId: string | null): Promise<Item> {
+  return req(`/api/items/${itemId}/reconcile`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ target_id: targetId }),
+  });
+}
+
+export async function restoreDb(file: File): Promise<{ status: string }> {
+  return req("/api/restore/db", {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body: file,
   });
 }
 

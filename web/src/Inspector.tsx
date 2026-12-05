@@ -37,6 +37,8 @@ interface Props {
   onAddGroup: (groupId: string, itemIds: string[], role?: string) => Promise<void>;
   onRemoveGroup: (groupId: string, itemIds: string[]) => Promise<void>;
   onOpenGroup: (groupId: string) => void;
+  onReconcile: (itemId: string, targetId: string | null) => Promise<void>;
+  onForget: (ids: string[]) => Promise<void>;
 }
 
 export function KindGlyph({ item, className = "w-8 h-8" }: { item: Item; className?: string }) {
@@ -57,6 +59,8 @@ export function Inspector({
   onAddGroup,
   onRemoveGroup,
   onOpenGroup,
+  onReconcile,
+  onForget,
 }: Props) {
   const [title, setTitle] = useState(item.title);
   const [notes, setNotes] = useState(item.notes);
@@ -64,6 +68,7 @@ export function Inspector({
   const [copied, setCopied] = useState(false);
   const [pickGroupId, setPickGroupId] = useState("");
   const [pickRole, setPickRole] = useState("");
+  const [confirmForget, setConfirmForget] = useState(false);
 
   useEffect(() => {
     setTitle(item.title);
@@ -72,6 +77,7 @@ export function Inspector({
     setCopied(false);
     setPickGroupId("");
     setPickRole("");
+    setConfirmForget(false);
   }, [item.id, item.title, item.notes]);
 
   const imgUrl = previewImageUrl(item, "l");
@@ -164,11 +170,76 @@ export function Inspector({
         </div>
 
         {item.availability !== "present" && (
-          <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
-            <span>
-              File is currently <strong>{item.availability}</strong>. Organization metadata is preserved.
-            </span>
+          <div className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+              <span>
+                File is currently <strong>{item.availability}</strong>. Organization metadata is preserved.
+              </span>
+            </div>
+            {confirmForget ? (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void onForget([item.id])}
+                  className="rounded bg-red-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-500"
+                >
+                  Confirm forget (files untouched)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmForget(false)}
+                  className="rounded bg-zinc-800 px-2 py-1 text-[11px] text-zinc-300"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmForget(true)}
+                className="text-[11px] text-amber-300 underline hover:text-amber-200"
+              >
+                Forget from catalog
+              </button>
+            )}
+          </div>
+        )}
+
+        {item.reconcile_candidates.length > 0 && (
+          <div className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-xs">
+            <div className="font-medium text-amber-200">Possible move detected</div>
+            <p className="text-[11px] text-zinc-300">
+              Identical content matched {item.reconcile_candidates.length} catalog item(s). Choose whether to inherit
+              metadata or keep separate:
+            </p>
+            <div className="space-y-1.5">
+              {item.reconcile_candidates.map((cand) => (
+                <div
+                  key={cand.id}
+                  className="flex items-center justify-between gap-2 rounded bg-zinc-950/90 border border-zinc-800 px-2 py-1.5"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-medium text-zinc-200">{cand.title}</div>
+                    <div className="truncate text-[10px] text-zinc-500">{cand.rel_path}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void onReconcile(item.id, cand.id)}
+                    className="shrink-0 rounded bg-amber-500 px-2 py-1 text-[11px] font-medium text-zinc-950 hover:bg-amber-400"
+                  >
+                    Merge
+                  </button>
+                </div>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => void onReconcile(item.id, null)}
+              className="w-full rounded bg-zinc-800 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
+            >
+              Keep separate
+            </button>
           </div>
         )}
 

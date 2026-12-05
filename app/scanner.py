@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import collections
 import fnmatch
+import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -95,12 +98,61 @@ def _classify_initial(rel_path: str, filename: str, ext: str) -> tuple[str, list
     return "other", [], title, tags
 
 
+def _hash_file_safe(root_real: str, rel_path: str) -> str | None:
+    cur = Path(root_real)
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    real = Path(os.path.realpath(cur))
+    root_p = Path(root_real)
+    try:
+        real.relative_to(root_p)
+    except ValueError:
+        return None
+    try:
+        with open(real, "rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+    except OSError:
+        return None
+
+
+def hash_missing_items(conn: sqlite3.Connection, root_id: int | None = None) -> int:
+    """Compute SHA-256 once for present items missing a hash (read-only 'rb')."""
+    where = "WHERE i.hash IS NULL AND i.availability = 'present'"
+    params: list[Any] = []
+    if root_id is not None:
+        where += " AND i.root_id = ?"
+        params.append(root_id)
+    rows = conn.execute(
+        f"""
+        SELECT i.id, i.rel_path, r.path AS root_path
+        FROM items i JOIN roots r ON r.id = i.root_id
+        {where}
+        """,
+        params,
+    ).fetchall()
+    hashed = 0
+    for idx, r in enumerate(rows, 1):
+        root_real = os.path.realpath(r["root_path"])
+        digest = _hash_file_safe(root_real, r["rel_path"])
+        if digest:
+            conn.execute("UPDATE items SET hash = ? WHERE id = ?", (digest, r["id"]))
+            hashed += 1
+        if idx % 25 == 0:
+            conn.commit()
+    if hashed:
+        conn.commit()
+    return hashed
+
+
 def scan_root(
     conn: sqlite3.Connection,
     root_row: sqlite3.Row,
     excludes: list[str],
     cache_dir: Path,
     workers: int = 2,
+    confirm_missing: bool = False,
 ) -> dict[str, Any]:
     root_id = root_row["id"]
     started = time.time()
@@ -118,7 +170,7 @@ def scan_root(
         )
         conn.execute("UPDATE items SET availability = 'inaccessible' WHERE root_id = ?", (root_id,))
         conn.commit()
-        return {"status": "unavailable", "seen": 0, "added": 0, "updated": 0, "missing": 0}
+        return {"status": "unavailable", "seen": 0, "added": 0, "updated": 0, "missing": 0, "moved": 0}
 
     root_real = os.path.realpath(raw_path)
     try:
@@ -131,7 +183,7 @@ def scan_root(
         )
         conn.execute("UPDATE items SET availability = 'inaccessible' WHERE root_id = ?", (root_id,))
         conn.commit()
-        return {"status": "unavailable", "seen": 0, "added": 0, "updated": 0, "missing": 0}
+        return {"status": "unavailable", "seen": 0, "added": 0, "updated": 0, "missing": 0, "moved": 0}
 
     prev_present = conn.execute(
         "SELECT COUNT(*) FROM items WHERE root_id = ? AND availability = 'present'",
@@ -144,12 +196,12 @@ def scan_root(
         )
         conn.execute("UPDATE items SET availability = 'inaccessible' WHERE root_id = ?", (root_id,))
         conn.commit()
-        return {"status": "unavailable", "seen": 0, "added": 0, "updated": 0, "missing": 0}
+        return {"status": "unavailable", "seen": 0, "added": 0, "updated": 0, "missing": 0, "moved": 0}
 
     existing_by_path: dict[str, sqlite3.Row] = {
         r["rel_path"]: r
         for r in conn.execute(
-            "SELECT id, rel_path, size, mtime_ns, availability, review FROM items WHERE root_id = ?",
+            "SELECT id, rel_path, size, mtime_ns, hash, availability, review FROM items WHERE root_id = ?",
             (root_id,),
         )
     }
@@ -160,8 +212,10 @@ def scan_root(
     now = time.time()
     added = 0
     updated = 0
+    moved = 0
     unchanged_ids: list[str] = []
     new_fts_ids: list[str] = []
+    new_files: list[tuple[str, str, int, int, str]] = []
 
     stack: list[str] = [root_real]
     while stack:
@@ -229,65 +283,134 @@ def scan_root(
                         )
                     updated += 1
             else:
-                item_id = str(uuid.uuid4())
-                kind, apps, title, tags = _classify_initial(rel_path, entry.name, ext)
-                conn.execute(
-                    """
-                    INSERT INTO items(
-                        id, root_id, rel_path, ext, size, mtime_ns,
-                        kind, title, availability, preview, first_seen, last_seen
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'present', 'pending', ?, ?)
-                    """,
-                    (item_id, root_id, rel_path, ext, st.st_size, st.st_mtime_ns, kind, title, now, now),
-                )
-                if apps:
-                    conn.executemany(
-                        "INSERT OR IGNORE INTO item_apps(item_id, app) VALUES (?, ?)",
-                        [(item_id, app) for app in apps],
-                    )
-                for tag_name in tags:
-                    tid = db._ensure_tag(conn, tag_name)
-                    if tid is not None:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO item_tags(item_id, tag_id) VALUES (?, ?)",
-                            (item_id, tid),
-                        )
-                new_fts_ids.append(item_id)
-                added += 1
+                new_files.append((rel_path, ext, st.st_size, st.st_mtime_ns, entry.name))
 
     if unchanged_ids:
         conn.executemany("UPDATE items SET last_seen = ? WHERE id = ?", [(now, iid) for iid in unchanged_ids])
 
+    # Move reconciliation: hash new files only when an unseen item with a known hash has matching size.
+    unseen_by_hash: dict[str, list[sqlite3.Row]] = collections.defaultdict(list)
+    unseen_sizes: set[int] = set()
+    for rel_path, prev in existing_by_path.items():
+        if rel_path in seen_paths or any(rel_path.startswith(pref) for pref in inaccessible_prefixes):
+            continue
+        if prev["hash"] and prev["availability"] in ("present", "missing"):
+            unseen_by_hash[prev["hash"]].append(prev)
+            unseen_sizes.add(prev["size"])
+
+    new_with_hash: dict[str, list[tuple[str, str, int, int, str]]] = collections.defaultdict(list)
+    unmatched_new: list[tuple[str, str, int, int, str, str | None, str]] = []
+    for nf in new_files:
+        rel_path, ext, size, mtime_ns, name = nf
+        if size in unseen_sizes:
+            digest = _hash_file_safe(root_real, rel_path)
+            if digest and digest in unseen_by_hash:
+                new_with_hash[digest].append(nf)
+                continue
+            unmatched_new.append((rel_path, ext, size, mtime_ns, name, digest, ""))
+        else:
+            unmatched_new.append((rel_path, ext, size, mtime_ns, name, None, ""))
+
+    reconciled_ids: set[str] = set()
+    for digest, nfs in new_with_hash.items():
+        cands = unseen_by_hash[digest]
+        if len(nfs) == 1 and len(cands) == 1:
+            # Confident 1-to-1 move: preserve UUID and all user metadata.
+            rel_path, ext, _size, mtime_ns, _name = nfs[0]
+            target = cands[0]
+            conn.execute(
+                """
+                UPDATE items
+                SET rel_path = ?, ext = ?, mtime_ns = ?, availability = 'present', last_seen = ?
+                WHERE id = ?
+                """,
+                (rel_path, ext, mtime_ns, now, target["id"]),
+            )
+            new_fts_ids.append(target["id"])
+            reconciled_ids.add(target["id"])
+            moved += 1
+        else:
+            # Ambiguous match: never silently merge; create unreviewed items with move hints.
+            hint = json.dumps([c["id"] for c in cands])
+            for rel_path, ext, size, mtime_ns, name in nfs:
+                unmatched_new.append((rel_path, ext, size, mtime_ns, name, digest, hint))
+
+    for rel_path, ext, size, mtime_ns, name, digest, hint in unmatched_new:
+        item_id = str(uuid.uuid4())
+        kind, apps, title, tags = _classify_initial(rel_path, name, ext)
+        conn.execute(
+            """
+            INSERT INTO items(
+                id, root_id, rel_path, ext, size, mtime_ns, hash,
+                kind, title, availability, preview, reconcile_hint, first_seen, last_seen
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'present', 'pending', ?, ?, ?)
+            """,
+            (item_id, root_id, rel_path, ext, size, mtime_ns, digest, kind, title, hint, now, now),
+        )
+        if apps:
+            conn.executemany(
+                "INSERT OR IGNORE INTO item_apps(item_id, app) VALUES (?, ?)",
+                [(item_id, app) for app in apps],
+            )
+        for tag_name in tags:
+            tid = db._ensure_tag(conn, tag_name)
+            if tid is not None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO item_tags(item_id, tag_id) VALUES (?, ?)",
+                    (item_id, tid),
+                )
+        new_fts_ids.append(item_id)
+        added += 1
+
     for iid in new_fts_ids:
         db.sync_fts(conn, iid)
 
-    missing_count = 0
+    # Mass-missing safety valve
+    would_go_missing: list[sqlite3.Row] = []
     for rel_path, prev in existing_by_path.items():
-        if rel_path in seen_paths:
+        if rel_path in seen_paths or prev["id"] in reconciled_ids:
             continue
         if any(rel_path.startswith(pref) for pref in inaccessible_prefixes):
             conn.execute("UPDATE items SET availability = 'inaccessible' WHERE id = ?", (prev["id"],))
         else:
+            would_go_missing.append(prev)
+
+    present_missing = sum(1 for p in would_go_missing if p["availability"] == "present")
+    threshold = max(50, int(0.25 * prev_present))
+    safety_triggered = (not confirm_missing) and prev_present > 0 and present_missing > threshold
+
+    missing_count = 0
+    if not safety_triggered:
+        for prev in would_go_missing:
             conn.execute("UPDATE items SET availability = 'missing' WHERE id = ?", (prev["id"],))
             missing_count += 1
 
     conn.commit()
     preview_stats = generate_pending_previews(conn, cache_dir, workers=workers, root_id=root_id)
+    hashed_count = hash_missing_items(conn, root_id=root_id)
 
-    err_msg = "; ".join(errors[:5]) if errors else None
+    if safety_triggered:
+        status = "needs_attention"
+        err_msg = f"{present_missing} items not found (> {threshold} threshold); confirm to mark missing"
+    else:
+        status = "ok"
+        err_msg = "; ".join(errors[:5]) if errors else None
+
     conn.execute(
-        "UPDATE roots SET status = 'ok', scan_finished = ?, scan_error = ? WHERE id = ?",
-        (time.time(), err_msg, root_id),
+        "UPDATE roots SET status = ?, scan_finished = ?, scan_error = ? WHERE id = ?",
+        (status, time.time(), err_msg, root_id),
     )
     conn.commit()
 
     return {
-        "status": "ok",
+        "status": status,
         "seen": len(seen_paths),
         "added": added,
         "updated": updated,
+        "moved": moved,
         "missing": missing_count,
+        "hashed": hashed_count,
         "previews": preview_stats,
         "errors": len(errors),
     }
@@ -298,6 +421,17 @@ def scan_all(
     excludes: list[str],
     cache_dir: Path,
     workers: int = 2,
+    confirm_missing_root_id: int | None = None,
 ) -> list[dict[str, Any]]:
     roots = conn.execute("SELECT * FROM roots ORDER BY id").fetchall()
-    return [scan_root(conn, r, excludes, cache_dir, workers=workers) for r in roots]
+    return [
+        scan_root(
+            conn,
+            r,
+            excludes,
+            cache_dir,
+            workers=workers,
+            confirm_missing=(r["id"] == confirm_missing_root_id),
+        )
+        for r in roots
+    ]
