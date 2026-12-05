@@ -1,0 +1,194 @@
+# Stash — Project Plan
+
+Canonical record of requirements, architecture, decisions, milestones and acceptance criteria. Keep it current. Rules for agents live in [AGENTS.md](AGENTS.md).
+
+**Status:** Plan approved 2026-12-04. Phase 1 (vertical slice) in progress. NAS audit pending (user will run `scripts/nas_audit.py`).
+
+## 1. Product
+
+Stash is a self-hosted, visual-first catalog of the creative files on a Synology DS723+. It indexes existing folders **read-only**, shows recognizable previews, and adds organization (tags, kinds, apps, collections, projects, packs, review inbox) as metadata **without moving or duplicating files**. You should only need to remember *what* a file is, not *where* it is.
+
+It is not an editor, a filesystem, cloud storage, an enterprise DAM, a SaaS product or a chatbot. AI is optional and comes later.
+
+Core concepts map onto a small model:
+
+| Concept | Implementation |
+|---|---|
+| Asset / idea / file | `items` row (one per physical file). Ideas are a preset view (kinds `reference`/`screenshot`, or status `concept`), not a separate entity. |
+| Collection, project, pack | One `groups` table with `type`. Projects add `status` and per-item `role`. Smart collections (Phase 4) add a saved filter. |
+| Inbox | Preset view `review = 'unreviewed'`, plus possible-move and reconciliation prompts. |
+| Favorites | `items.favorite` flag. |
+
+Distinct dimensions (never conflated): **kind** (brush, font, image, vector, source, texture…), **apps** (many per item: Affinity, Procreate, Photoshop…), **creative status** (concept, active, finished, abandoned), **project role** (source, reference, export, mockup, print-ready), **review** (unreviewed, reviewed, deferred), **availability** (present, missing, inaccessible).
+
+## 2. Environment verification (2026-12-04)
+
+- Repo `subarude15/stash`, branch `main`, origin `https://github.com/subarude15/stash.git`, one commit (`2aea28a first commit`), clean tree. The original `README.md` was UTF-16LE with CRLF line endings; it is replaced with UTF-8.
+- The dev VM is a remote Linux VM with Python 3.12, SQLite with FTS5, Node 22, Docker and `gh`. **It cannot reach the NAS, the NUC or the home network**, and has no SMB/NFS mounts. NAS discovery is blocked here (see §9).
+- Ponytail was not installed (no workspace or global rules, no `agy` CLI). It is now installed **workspace-scoped** (no global changes): `.agents/rules/ponytail.md` (always-on rules) plus `.agents/skills/ponytail-review` and `ponytail-audit`, pinned to upstream commit `ebd8654`, MIT. The global alternative `agy plugin install https://github.com/DietrichGebert/ponytail` was not run (needs approval and is not required).
+
+## 3. Architecture
+
+One container, one process, one database.
+
+- **Backend:** Python 3.12, FastAPI + Uvicorn, stdlib `sqlite3` (WAL) with FTS5. No ORM. It serves the API, the built SPA (`StaticFiles`), thumbnails and original downloads.
+- **Background work:** in-process threads, one scan at a time. Previews are generated in a bounded `ProcessPoolExecutor` (default 2 workers, with memory and CPU rlimits and a per-file timeout). The work queue is the database itself: `preview='pending'` and `hash IS NULL`. Scans run on a configurable interval plus a manual "Rescan" button. No job service, no filesystem watching.
+- **Frontend:** React + TypeScript + Vite + Tailwind CSS v4, a handful of files. No router (view state in `URLSearchParams` and History API), no state library, plain `fetch`. Native `<dialog>`, `<datalist>` (tag autocomplete), `<input type=range>` (density), `loading="lazy"` and `content-visibility` for large grids. `lucide-react` for icons.
+- **PWA:** web manifest, icons and Apple meta tags. No service worker initially: it is not required for installation on iOS or current Chromium, and offline use means "the backend is reachable", not offline caching.
+- **Config:** a `stash.toml` file read with stdlib `tomllib` (roots: `name`, `path`, `display_path` for copy-path such as a UNC share, `exclude` globs; scan interval; worker count; cache and data dirs). An example file is committed and the real one is ignored. **Roots are configured only on the server.**
+- **Storage separation:** `/library/*` read-only mounts | `/data/stash.db` (local disk) | `/data/cache/` thumbnails | logs to stdout.
+- **Deploy (Phase 3):** Docker Compose on the DS723+ (Container Manager) with read-only bind mounts. This is the recommended host because native local paths give reliable mtime, inode and availability, and no SMB is involved. The NUC is a fallback for heavy preview work only after benchmarking. In that case the database stays on the NUC's local disk and the library is mounted read-only over SMB/NFS.
+
+Why not the alternatives: Postgres, Redis and Celery add services with no requirement behind them. Next.js adds SSR, which this app does not need. A router or state library is unnecessary for about five views. An ORM is unnecessary for about seven tables.
+
+## 4. Data model (minimal)
+
+Phase 1 tables:
+
+```sql
+roots(id INTEGER PRIMARY KEY, name TEXT UNIQUE, path TEXT, display_path TEXT,
+      status TEXT,                -- ok | unavailable | needs_attention | scanning
+      scan_started REAL, scan_finished REAL, scan_error TEXT)
+
+items(id TEXT PRIMARY KEY,         -- UUID4: permanent identity, never the path
+      root_id INTEGER REFERENCES roots, rel_path TEXT, UNIQUE(root_id, rel_path),
+      ext TEXT, size INTEGER, mtime_ns INTEGER, hash TEXT,          -- sha256, lazy
+      kind TEXT, title TEXT, notes TEXT, status TEXT, favorite INTEGER DEFAULT 0,
+      review TEXT DEFAULT 'unreviewed', availability TEXT DEFAULT 'present',
+      preview TEXT DEFAULT 'pending', preview_w INTEGER, preview_h INTEGER,  -- pending|ok|none|failed
+      first_seen REAL, last_seen REAL)
+
+item_apps(item_id, app, PRIMARY KEY(item_id, app))
+tags(id INTEGER PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE)
+item_tags(item_id, tag_id, PRIMARY KEY(item_id, tag_id))
+items_fts USING fts5(title, path, notes, tags, tokenize='unicode61 remove_diacritics 2')  -- rowid = items.rowid
+```
+
+Added in Phase 2 (not before):
+
+```sql
+groups(id TEXT PRIMARY KEY, type TEXT CHECK(type IN ('collection','project','pack')),
+       name TEXT, status TEXT, notes TEXT, cover_item_id TEXT, created REAL)
+group_items(group_id, item_id, role TEXT, PRIMARY KEY(group_id, item_id))
+```
+
+Preview files are addressed by item id (`cache/ab/<uuid>-{s,l}.webp`), so no preview table is needed. Scan state lives on `roots`. Schema changes use `PRAGMA user_version` plus ordered SQL statements; no migration framework.
+
+## 5. Indexing and reconciliation
+
+Per root, per scan:
+
+1. **Availability gate.** If the root path is missing, unlistable, or empty while it previously had items, set the root to `unavailable` and its items to `inaccessible`, and stop. Nothing is marked missing.
+2. **Walk** with `os.scandir`. Never follow symlinks (symlinked files and directories are skipped). Apply excludes; defaults: `@eaDir`, `#recycle`, `#snapshot`, `.git`, `node_modules`, `__MACOSX`, `.DS_Store`, `._*`, `Thumbs.db`, `desktop.ini`. Directories that error are recorded, and their known items become `inaccessible`, not missing.
+3. **Known path, same size and mtime:** only `last_seen` is touched. No re-hash, no re-preview.
+   **Known path, changed:** update file facts, clear `hash`, set `preview='pending'`. All user metadata is kept.
+4. **New paths vs unseen items (move detection).** Hash new files only when an unseen item has the same size. Exactly one unseen item and exactly one new file with the same hash means a confident move: update `rel_path` and keep the UUID, tags and groups. Any other overlap creates a new unreviewed item, and the Inbox shows a "possible move" prompt (merge metadata, or keep separate).
+5. **Remaining unseen items become `missing`**, except through a safety valve: if more than max(50, 25 %) of a root's items would go missing in one scan, nothing is marked, and the root becomes `needs_attention` for the user to confirm.
+6. **Never delete rows automatically.** Missing items keep their metadata until you explicitly "forget" them.
+
+Automation writes kind, apps, title and suggested tags only while an item is `unreviewed`. After review, the scanner updates file facts only. **Duplicates** are present items that share a hash. They are shown under a filter and never merged. Hashing (`hashlib.file_digest`, sha256) runs in the background for every file once, and again only after a change.
+
+## 6. Previews (feasibility, to be verified on real files)
+
+Thumbnails are WebP in two sizes: about 480 px for the grid and about 1600 px for the inspector. They are contained, never cropped. Files without a preview get a styled type placeholder in the UI (icon and extension), so no placeholder images are generated.
+
+| Format | Approach | New dependency | Confidence |
+|---|---|---|---|
+| PNG, JPEG, WebP, GIF, TIFF, BMP | Pillow | Pillow | High (synthetic tests) |
+| HEIC | `pillow-heif`, **only if the audit shows HEIC** | conditional | High |
+| SVG | Not rasterized server-side. The browser renders the original in `<img>` (scripts are inert there; served with `CSP: sandbox`). Large files above a cap get a placeholder | none | High; very large SVG performance to check |
+| PDF; AI saved with PDF compatibility | `pypdfium2` page 1 (PDFium is heavily fuzzed; Apache/BSD license) | pypdfium2 (Phase 2) | High; AI files without PDF compatibility fall back to a placeholder |
+| PSD | Pillow merged composite (needs "maximize compatibility"); add `psd-tools` only if real files fail | none at first | Medium. PSB is not supported by Pillow |
+| `.procreate` | ZIP containing `QuickLook/Thumbnail.png` (stdlib `zipfile` + Pillow) | none | High (documented); verify on real file |
+| `.brushset` / `.brush` | ZIP with a `QuickLook/Thumbnail.png` per brush; strip of up to 4 on a dark background | none | Medium-high; verify |
+| `.afphoto`, `.afdesign`, `.afpub` | afphoto technique: Affinity embeds an uncompressed PNG preview; scan for PNG signatures and keep the largest by IHDR area, validated by Pillow | none (see decision D4) | Medium; afphoto is v0.1, 4 commits, 0 stars, Rust, tested on Photo 2 only. Affinity v3 files to be checked |
+| Fonts (TTF, OTF; WOFF/WOFF2 to test) | Pillow FreeType "Aa" + family-name specimen | none | High for TTF/OTF |
+| ZIP | List members (shown in inspector). Preview = cover/preview-named or largest image member, within size and ratio caps | none | High |
+| ABR, EPS, `.afbrushes`, RAR/7z, video | Placeholder. EPS is excluded on purpose: rendering it means running Ghostscript, which executes PostScript and has a CVE history | — | — |
+
+**Hardening:** preview workers run with `RLIMIT_AS` and a CPU limit, a per-file timeout and a crash-means-`failed` policy. Pillow `MAX_IMAGE_PIXELS` is set explicitly. ZIP members are capped at 100 MB, compression ratio at 100:1, and the number of members inspected is capped. One bad file marks one item `failed`, and the scan continues.
+
+## 7. Workflows and UI
+
+1. **Find:** type in search (FTS over title, path, notes, tags, with prefix matching) → refine with filter chips (kind, app, tag, ext, review, status, favorite, availability; collection and project in Phase 2) → open inspector → download, copy NAS path, or (iOS) share.
+2. **Triage inbox:** grid of unreviewed items → keyboard (J/K, R = reviewed, D = defer, T = tag) or select multiple → bulk set kind, tags, apps, then mark reviewed.
+3. **Organize:** add selected items to a collection, project (with a role) or pack; set project status. No files move.
+4. **Recover:** a rescan detects changes, moves and missing files. The Inbox shows ambiguous matches, and unavailable roots show a banner instead of losing data.
+
+**Visual direction** (concept mockups in the planning walkthrough): dark neutral zinc surfaces, one restrained warm-amber accent for selection and primary action, system font stack (Segoe UI on Windows, SF on Apple, no web-font dependency), artwork on slightly lighter tiles shown uncropped, compact chrome, no dashboards, gradients or oversized headers.
+
+- **≥ 1024 px:** left sidebar (Library, Inbox with count, Projects, Packs, Ideas; Collections and Favorites below; root status at the bottom), toolbar (search, filter chips, density slider, grid/list), grid, collapsible right inspector.
+- **768–1023 px:** icon rail plus overlay inspector sheet.
+- **< 768 px:** bottom tab bar, filters in a bottom-sheet `<dialog>`, full-height inspector, explicit "Select" mode (no hidden long-press), 44 px targets, floating bulk-action bar.
+- **States:** skeleton tiles while loading; empty states that say what to do next; error toasts; root-unavailable banner; per-item "missing"/"inaccessible" badges.
+- **Accessibility:** WCAG AA contrast, visible focus rings, a grid usable with arrow keys, labelled icon buttons, honoring `prefers-reduced-motion`.
+
+## 8. Security boundaries
+
+- Roots come from server config only. Downloads resolve item id → `realpath(root/rel_path)` → must sit under `realpath(root)` and must not be a symlink → stream it with `attachment`, `nosniff` and `CSP: sandbox`.
+- Source files are opened `rb` only. The scanner tests prove it by checksumming the fixture tree before and after.
+- Untrusted parsing is isolated as described in §6. API input is validated by FastAPI/Pydantic, and SQL is parameterized only.
+- Auth (D9): no auth in local dev (bound to localhost). Remote access goes through the user's existing **Cloudflare Tunnel plus Cloudflare Access** (Google login restricted to the owner), which also provides HTTPS. Phase 3 decides two things. First, whether Stash also verifies the `Cf-Access-Jwt-Assertion` header, as defense in depth. Second, whether a LAN port is published at all; without one, LAN use also depends on the internet. Two side effects to note: Cloudflare's edge sees decrypted traffic (previews and downloads), and Cloudflare limits request bodies to 100 MB (relevant to Phase 4 intake uploads).
+- No telemetry and no external calls. AI (Phase 4) is off by default, local-first, uses validated structured output, and stores results as suggestions only.
+
+## 9. NAS discovery
+
+**Blocked:** this VM cannot reach your network. Use the read-only, stdlib-only [scripts/nas_audit.py](scripts/nas_audit.py). It does no hashing, skips Synology `@eaDir` and `#recycle`, does not follow symlinks, reads only ZIP central directories, and outputs aggregate Markdown. It was verified on a synthetic tree, including a symlink escape, an unreadable directory, a broken ZIP and a missing root, with the source checksum unchanged.
+
+Run it on the NAS over SSH (`python3 nas_audit.py /volume1/<share> --examples > audit.md`). If DSM has no `python3`: `docker run --rm -v /volume1/<share>:/lib:ro -v $PWD:/s python:3.12-alpine python /s/nas_audit.py /lib --examples`. From Windows with Python: `py nas_audit.py \\NAS\<share>`. Review the output before sharing, because folder names, filename words and `--examples` paths can be private. Hermes can run the same command.
+
+The audit decides preview priorities, rule-based classification keywords, pack patterns and whether HEIC/PSB/RAW need dependencies.
+
+## 10. Milestones
+
+| Phase | Scope | Done when |
+|---|---|---|
+| **1 Vertical slice** | Config + roots; schema; scanner (walk, excludes, incremental by size+mtime, availability gate, missing marking, no symlinks); raster image thumbnails; FTS search; filters (kind, app, tag, ext, review, favorite, availability); item PATCH (single and bulk via one endpoint); inbox view; responsive shell, grid/list, density, inspector, tag editing; synthetic fixture generator; pytest for acceptance items marked ① | A fixture file is scanned, appears in the UI, is tagged and reviewed, and survives restart and rescan; verified in the browser at 390/820/1440 px; labelled "Fixture library" |
+| **2a Organize** | `groups` (collections, projects with status and roles, packs); bulk add/edit; deterministic rules (extension → kind/apps, folder and filename keywords → kind/tags as suggestions) | Grouping persists; bulk flows verified |
+| **2b Integrity** | Background hashing, duplicates filter, move reconciliation and possible-move prompts, safety valve, "forget" action, download, copy path, SQLite backup (`Connection.backup`) / validated restore, JSON metadata export | Acceptance items ② pass |
+| **2c Previews** | pypdfium2, Procreate/brushset, Affinity, PSD, fonts, ZIP, tested on **your approved real samples (kept local, never committed)** | Per-format pass/fail table recorded here |
+| **3 Deploy** | Dockerfile (multi-stage: node build → python slim), `compose.yaml` with `:ro` library mounts, `/data` volume, non-root UID with read-only library access, memory limit, healthcheck, auth + HTTPS via your existing remote access, backup/recovery docs | Running on the NAS **only after approval**; resource use measured |
+| **4 Daily use** | Chosen one at a time from observed friction: pack auto-detection, smart collections, custom covers, writable intake (upload to a separate intake root), reusable rules, optional Ollama enrichment, preferred versions, PWA polish, iOS share-sheet export | Per item |
+
+## 11. Critical acceptance tests
+
+① = automated in Phase 1, ② = Phase 2, B = browser-verified.
+
+- ① Scanning does not modify source files (checksum the tree before and after).
+- ① Repeated scans create no duplicate records.
+- ① Metadata survives a process restart and rescans (tags, review, kind).
+- ① An unavailable root (missing, unmounted or empty dir) marks items inaccessible and keeps all metadata.
+- ① Malformed or unsupported files (truncated PNG, zero-byte file, decompression bomb, unknown ext) do not crash the scan.
+- ① Search returns the expected records (title, path, tag, prefix).
+- ① File retrieval cannot escape roots (`../`, symlinks, absolute paths, unknown id).
+- ② A confident move keeps the UUID and metadata; an ambiguous move creates a new item plus a prompt and no merge.
+- ② The mass-missing safety valve triggers.
+- ② Duplicate detection finds identical content at two paths and keeps both items.
+- ② Project and collection relationships persist; backup → restore round-trips the organization.
+- ② Untrusted content cannot execute (SVG served sandboxed; ZIP traversal names are never extracted to disk; worker rlimits trip on a bomb).
+- Phase 4: an AI provider outage does not affect library operations.
+- B Desktop and tablet workflows: navigate, search, filter, select, inspect, tag, bulk, inbox, group; keyboard paths; loading, empty and error states; placeholders. Real iPad and iPhone behavior (install, download, share, file picker) **needs your device verification**.
+
+## 12. Decisions
+
+- D1 Single FastAPI process with stdlib sqlite3; SQLite columns serve as the work queue.
+- D2 One `groups` table for collections, projects and packs, which saves about four tables. Packs appear in Phase 2a because they cost almost nothing on this model; automatic pack detection stays in Phase 4.
+- D3 The review state doubles as the "user approved" lock against automation.
+- D4 (approved 2026-12-04) Affinity previews: port afphoto's PNG-scan technique to about 25 lines of Python instead of adding a Rust build, and verify on real files first. It locates an embedded standard PNG and does not parse the proprietary format.
+- D5 No server-side SVG or EPS rendering, for security.
+- D6 Ideas start as file-backed items (preset view). Text-only notes are in the backlog.
+- D7 No service worker, router or state library until a need shows up.
+- D8 (approved) Host on the DS723+ in Docker with read-only library mounts. The NUC is a fallback only.
+- D9 (approved) Remote access through the existing Cloudflare Tunnel plus Access (Google, owner only). No auth system of Stash's own.
+
+## 13. Risks / experiments
+
+1. Proprietary previews: Affinity (including v3 files), Procreate brushsets, PSD/PSB, non-PDF AI. Needs 2–3 real samples per format.
+2. DS723+ capacity (Ryzen R1600, 2 cores) when rendering large PSD/PDF files. The user believes 64 GB RAM is installed; Synology's official maximum is 32 GB, so verify with `free -g` in Phase 3. Benchmark there; the NUC is the fallback.
+3. Grid performance at your real item count (paging + lazy images; virtualization only if measured).
+4. Cloudflare Tunnel integration: LAN access without internet, and the 100 MB upload limit.
+5. iOS Safari specifics: no Web Share Target; `navigator.share` with files and `<a download>` behavior must be tested on device.
+
+## 14. Backlog (deferred, do not scaffold)
+
+Native Windows/iOS clients, File Provider, font management, brush rendering, print-production management, version control, visual similarity/embeddings/vector DB, conversational search, physical reorganization (Organize mode), moodboard canvas, browser extensions, multi-user permissions, billing/SaaS, Hermes MCP, text-only idea notes, video previews, service-worker offline cache.

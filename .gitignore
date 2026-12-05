@@ -1,0 +1,38 @@
+# Credentials and local configuration
+.env
+.env.*
+!.env.example
+stash.toml
+*.local.*
+
+# Local data: databases, preview caches, uploads, dev libraries, private inventories
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+cache/
+uploads/
+dev-library/
+audit*.md
+inventory*
+
+# Never commit artwork samples
+samples/
+
+# Build output and dependencies
+node_modules/
+dist/
+build/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# OS / editor / temp
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.log
