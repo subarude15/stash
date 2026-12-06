@@ -24,3 +24,8 @@ name = "Library"
 path = "/library"
 display_path = "NAS/Library"
 is_fixture = false
+
+# [schedule]
+# rescan_enabled = true
+# rescan_time = "03:30"
+# timezone = "America/New_York"

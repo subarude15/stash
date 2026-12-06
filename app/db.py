@@ -8,7 +8,7 @@ import time
 import uuid
 from typing import Any
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 ALLOWED_REVIEWS = {"unreviewed", "reviewed", "deferred"}
 ALLOWED_STATUSES = {"", "concept", "active", "finished", "abandoned"}
@@ -104,6 +104,13 @@ CREATE TABLE IF NOT EXISTS group_items (
 CREATE INDEX IF NOT EXISTS idx_group_items_item ON group_items(item_id);
 """
 
+SCHEMA_V4_SQL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
 
 def connect(db_path: str | os.PathLike[str]) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
@@ -126,9 +133,29 @@ def init_db(conn: sqlite3.Connection) -> None:
         if "reconcile_hint" not in cols:
             conn.execute("ALTER TABLE items ADD COLUMN reconcile_hint TEXT NOT NULL DEFAULT ''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_hash ON items(hash)")
+    if ver < 4:
+        conn.executescript(SCHEMA_V4_SQL)
     if ver < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
+
+
+def get_meta(conn: sqlite3.Connection, key: str) -> Any:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row["value"])
+    except (ValueError, TypeError):
+        return None
+
+
+def set_meta(conn: sqlite3.Connection, key: str, value: Any) -> None:
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, json.dumps(value)),
+    )
+    conn.commit()
 
 
 def sync_roots(conn: sqlite3.Connection, root_configs: list[dict[str, Any]]) -> dict[str, int]:
@@ -492,12 +519,17 @@ def get_state(conn: sqlite3.Connection, scanning: bool) -> dict[str, Any]:
     ]
     exts = [r[0] for r in conn.execute("SELECT DISTINCT ext FROM items WHERE ext != '' ORDER BY ext")]
     groups = list_groups(conn)
+    sched = get_meta(conn, "last_scheduled_scan") or {}
     return {
         "scanning": scanning,
         "roots": roots,
         "counts": counts,
         "facets": {"kinds": kinds, "apps": apps, "tags": tags, "exts": exts},
         "groups": groups,
+        "last_scheduled_scan_started": sched.get("started"),
+        "last_scheduled_scan_finished": sched.get("finished"),
+        "last_scheduled_scan_status": sched.get("status"),
+        "last_scheduled_scan_counts": sched.get("counts"),
     }
 
 

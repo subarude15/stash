@@ -710,6 +710,23 @@ export default function App() {
                 <span className="text-[11px] text-zinc-500 tabular-nums">{r.item_count}</span>
               </div>
             ))}
+            {appState?.last_scheduled_scan_finished && (
+              <p className="text-[11px] leading-snug text-zinc-500 pt-1">
+                {(() => {
+                  const t = new Date(appState.last_scheduled_scan_finished * 1000).toLocaleString([], {
+                    month: "short",
+                    day: "numeric",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  });
+                  const c = appState.last_scheduled_scan_counts;
+                  if (appState.last_scheduled_scan_status === "skipped") {
+                    return `Last auto-scan: ${t}, skipped (scan running)`;
+                  }
+                  return `Last auto-scan: ${t}, ${c?.added ?? 0} new, ${c?.changed ?? 0} changed, ${c?.removed ?? 0} removed`;
+                })()}
+              </p>
+            )}
           </div>
           <div className="flex gap-1.5">
             <button

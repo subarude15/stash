@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import mimetypes
 import os
@@ -10,8 +11,10 @@ import time
 import tomllib
 import zipfile
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
@@ -27,6 +30,25 @@ mimetypes.add_type("application/manifest+json", ".webmanifest")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIST = REPO_ROOT / "web" / "dist"
+
+
+def _parse_hhmm(raw: str) -> tuple[int, int]:
+    parts = raw.strip().split(":")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid HH:MM schedule time: {raw}")
+    h, m = int(parts[0]), int(parts[1])
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        raise ValueError(f"Invalid HH:MM schedule time: {raw}")
+    return h, m
+
+
+def _next_occurrence(now_dt: datetime, hhmm: str, tz: ZoneInfo) -> datetime:
+    h, m = _parse_hhmm(hhmm)
+    local_now = now_dt.astimezone(tz)
+    target = local_now.replace(hour=h, minute=m, second=0, microsecond=0)
+    if target <= local_now:
+        target = (local_now + timedelta(days=1)).replace(hour=h, minute=m, second=0, microsecond=0)
+    return target
 
 
 def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
@@ -54,6 +76,11 @@ def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
                 "is_fixture": bool(r.get("is_fixture", False)),
             }
         )
+    sched_raw = raw.get("schedule") or {}
+    rescan_time = str(sched_raw.get("rescan_time", "03:30")).strip()
+    timezone = str(sched_raw.get("timezone", "America/New_York")).strip()
+    _parse_hhmm(rescan_time)
+    ZoneInfo(timezone)
     return {
         "data_dir": data_dir,
         "cache_dir": cache_dir,
@@ -62,6 +89,11 @@ def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
         "preview_workers": int(raw.get("preview_workers", 2)),
         "exclude": list(raw.get("exclude", DEFAULT_EXCLUDES)),
         "roots": roots,
+        "schedule": {
+            "rescan_enabled": bool(sched_raw.get("rescan_enabled", True)),
+            "rescan_time": rescan_time,
+            "timezone": timezone,
+        },
     }
 
 
@@ -244,6 +276,62 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
             state["scanning"] = False
             scan_lock.release()
 
+    def run_scheduled_scan() -> list[dict[str, Any]]:
+        now = time.time()
+        if state["scanning"] or not scan_lock.acquire(blocking=False):
+            with db_lock:
+                prev = db.get_meta(conn, "last_scheduled_scan") or {}
+                db.set_meta(
+                    conn,
+                    "last_scheduled_scan",
+                    {
+                        "started": now,
+                        "finished": now,
+                        "status": "skipped",
+                        "counts": prev.get("counts"),
+                    },
+                )
+            return []
+        state["scanning"] = True
+        scan_conn = db.connect(cfg["db_path"])
+        started = time.time()
+        results: list[dict[str, Any]] = []
+        status = "ok"
+        try:
+            results = scan_all(
+                scan_conn,
+                cfg["exclude"],
+                cfg["cache_dir"],
+                workers=cfg["preview_workers"],
+                retry_failed=False,
+            )
+            if results and not all(r.get("status") == "ok" for r in results):
+                status = next((str(r.get("status")) for r in results if r.get("status") != "ok"), "error")
+            return results
+        except Exception:
+            status = "error"
+            return []
+        finally:
+            scan_conn.close()
+            state["scanning"] = False
+            scan_lock.release()
+            counts = {
+                "added": sum(int(r.get("added", 0)) for r in results),
+                "changed": sum(int(r.get("updated", 0)) for r in results),
+                "removed": sum(int(r.get("missing", 0)) for r in results),
+            }
+            with db_lock:
+                db.set_meta(
+                    conn,
+                    "last_scheduled_scan",
+                    {
+                        "started": started,
+                        "finished": time.time(),
+                        "status": status,
+                        "counts": counts,
+                    },
+                )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if scan_on_startup:
@@ -258,14 +346,42 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 while not stop_event.wait(interval):
                     run_scan_sync()
             threading.Thread(target=loop, daemon=True).start()
+
+        async def _scheduler_loop() -> None:
+            sched = cfg["schedule"]
+            tz = ZoneInfo(sched["timezone"])
+            last_rescan_day: Any = None
+            while not stop_event.is_set():
+                if not sched["rescan_enabled"]:
+                    return
+                now_local = datetime.now(tz)
+                target = _next_occurrence(now_local, sched["rescan_time"], tz)
+                delay = max(1.0, (target - now_local).total_seconds())
+                try:
+                    await asyncio.sleep(min(delay, 3600.0))
+                except asyncio.CancelledError:
+                    return
+                cur_local = datetime.now(tz)
+                if cur_local < target:
+                    continue
+                if last_rescan_day != cur_local.date():
+                    last_rescan_day = cur_local.date()
+                    await asyncio.to_thread(run_scheduled_scan)
+
+        sched_task = asyncio.create_task(_scheduler_loop()) if cfg["schedule"]["rescan_enabled"] else None
         yield
         stop_event.set()
+        if sched_task is not None:
+            sched_task.cancel()
+            await asyncio.gather(sched_task, return_exceptions=True)
         with scan_lock:
             pass
         conn.close()
 
     app = FastAPI(title="Stash", lifespan=lifespan)
     app.state.run_scan_sync = run_scan_sync
+    app.state.run_scheduled_scan = run_scheduled_scan
+    app.state.scan_lock = scan_lock
     app.state.cfg = cfg
 
     @app.get("/api/health")

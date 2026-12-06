@@ -119,6 +119,10 @@ export interface AppState {
     exts: string[];
   };
   groups: GroupInfo[];
+  last_scheduled_scan_started: number | null;
+  last_scheduled_scan_finished: number | null;
+  last_scheduled_scan_status: string | null;
+  last_scheduled_scan_counts: { added: number; changed: number; removed: number } | null;
 }
 
 export interface ItemQuery {

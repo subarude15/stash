@@ -649,6 +649,43 @@ def test_pwa_manifest_and_icons(tmp_path: Path) -> None:
         assert 'apple-touch-icon.png' in html
 
 
+def test_schedule_defaults_and_skip_when_scanning(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    Image.new("RGB", (64, 64), (245, 158, 11)).save(lib / "a.png", format="PNG")
+    cfg = _write_cfg(tmp_path, lib)  # no [schedule] section
+
+    app = create_app(cfg, scan_on_startup=False)
+    sched = app.state.cfg["schedule"]
+    assert sched["rescan_enabled"] is True
+    assert sched["rescan_time"] == "03:30"
+    assert sched["timezone"] == "America/New_York"
+
+    with TestClient(app) as client:
+        # Scheduled scan runs incremental scan cleanly and records state
+        res = app.state.run_scheduled_scan()
+        assert len(res) == 1
+        assert res[0]["added"] == 1
+        st = client.get("/api/state").json()
+        assert st["last_scheduled_scan_status"] == "ok"
+        assert st["last_scheduled_scan_started"] is not None
+        assert st["last_scheduled_scan_finished"] is not None
+        assert st["last_scheduled_scan_counts"] == {"added": 1, "changed": 0, "removed": 0}
+
+        # While another scan holds scan_lock, scheduled scan skips and records skipped
+        acquired = app.state.scan_lock.acquire(blocking=False)
+        assert acquired
+        try:
+            skipped = app.state.run_scheduled_scan()
+            assert skipped == []
+        finally:
+            app.state.scan_lock.release()
+
+        st2 = client.get("/api/state").json()
+        assert st2["last_scheduled_scan_status"] == "skipped"
+
+
+
 
 
 
