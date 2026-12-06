@@ -685,6 +685,91 @@ def test_schedule_defaults_and_skip_when_scanning(tmp_path: Path) -> None:
         assert st2["last_scheduled_scan_status"] == "skipped"
 
 
+def test_nightly_backup_integrity_gzip_and_retention(tmp_path: Path) -> None:
+    import gzip
+    import sqlite3
+
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    Image.new("RGB", (64, 64), (245, 158, 11)).save(lib / "a.png", format="PNG")
+    cfg = tmp_path / "stash.toml"
+    data = tmp_path / "data"
+    cache = data / "cache"
+    cfg.write_text(
+        f"""
+data_dir = "{data.as_posix()}"
+cache_dir = "{cache.as_posix()}"
+scan_interval_seconds = 0
+preview_workers = 1
+
+[schedule]
+rescan_enabled = true
+rescan_time = "03:30"
+backup_enabled = true
+backup_time = "03:00"
+backup_keep = 3
+timezone = "America/New_York"
+
+[[roots]]
+name = "Test"
+path = "{lib.as_posix()}"
+""",
+        encoding="utf-8",
+    )
+
+    app = create_app(cfg, scan_on_startup=False)
+    assert app.state.cfg["schedule"]["backup_keep"] == 3
+    assert app.state.cfg["schedule"]["backup_time"] == "03:00"
+
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+
+        # 1. Trigger backup via POST /api/backups -> creates .db.gz inside data/backups/ and removes uncompressed .db
+        res = client.post("/api/backups")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["backup"]["integrity_ok"] is True
+        assert body["backup"]["name"].startswith("stash-") and body["backup"]["name"].endswith(".db.gz")
+        assert body["backup"]["size"] > 0
+
+        backups_dir = data / "backups"
+        assert list(backups_dir.glob("*.db")) == []
+        gz_files = list(backups_dir.glob("stash-*.db.gz"))
+        assert len(gz_files) == 1
+
+        # Verify gzipped SQLite opens cleanly and passes PRAGMA integrity_check with real data
+        raw_db = gzip.decompress(gz_files[0].read_bytes())
+        check_db = tmp_path / "verify.db"
+        check_db.write_bytes(raw_db)
+        c = sqlite3.connect(str(check_db))
+        assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert c.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 1
+        c.close()
+
+        # 2. Failed integrity check deletes bad backup and records failure
+        def corrupt_db(p: Path) -> None:
+            p.write_bytes(b"corrupt-sqlite-bytes")
+
+        try:
+            app.state.run_backup_sync(_before_check=corrupt_db)
+            assert False, "expected backup integrity check failure"
+        except Exception:
+            pass
+        assert list(backups_dir.glob("*.db")) == []
+        listed = client.get("/api/backups").json()
+        assert listed["last_backup"]["status"] == "failed"
+        assert len(listed["backups"]) == 1  # corrupt backup was deleted
+
+        # 3. Retention pruning: create 4 more backups -> total 5 attempted, only newest backup_keep=3 kept
+        for _ in range(4):
+            assert client.post("/api/backups").status_code == 200
+        listed2 = client.get("/api/backups").json()
+        assert len(listed2["backups"]) == 3
+        assert len(list(backups_dir.glob("stash-*.db.gz"))) == 3
+        assert all(b["integrity_ok"] is True for b in listed2["backups"])
+
+
+
 
 
 

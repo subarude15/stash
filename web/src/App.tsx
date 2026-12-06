@@ -25,8 +25,10 @@ import {
   KINDS,
   addGroupItems,
   confirmMissing,
+  createBackup,
   createGroup,
   deleteGroup,
+  fetchBackups,
   fetchItems,
   fetchState,
   forgetItems,
@@ -39,6 +41,7 @@ import {
   restoreDb,
   triggerScan,
   type AppState,
+  type BackupsResponse,
   type GroupType,
   type Item,
   type ItemQuery,
@@ -112,6 +115,8 @@ export default function App() {
   const [newCollectionName, setNewCollectionName] = useState("");
   const [showNewCollection, setShowNewCollection] = useState(false);
   const [restoreStatus, setRestoreStatus] = useState<string | null>(null);
+  const [backupsInfo, setBackupsInfo] = useState<BackupsResponse | null>(null);
+  const [backingUp, setBackingUp] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const searchRef = useRef<HTMLInputElement>(null);
@@ -745,6 +750,7 @@ export default function App() {
                 setRestoreStatus(null);
                 setMobileNavOpen(false);
                 backupDialogRef.current?.showModal();
+                void fetchBackups().then(setBackupsInfo).catch(() => {});
               }}
               aria-label="Backup and library tools"
               title="Backup & integrity"
@@ -1477,6 +1483,25 @@ export default function App() {
               <div className="font-semibold text-zinc-100 tabular-nums">{appState?.counts.failed_previews ?? 0}</div>
             </div>
           </div>
+
+          {appState?.last_scheduled_scan_finished && (
+            <p className="text-[11px] text-zinc-400">
+              {(() => {
+                const t = new Date(appState.last_scheduled_scan_finished * 1000).toLocaleString([], {
+                  month: "short",
+                  day: "numeric",
+                  hour: "2-digit",
+                  minute: "2-digit",
+                });
+                const c = appState.last_scheduled_scan_counts;
+                if (appState.last_scheduled_scan_status === "skipped") {
+                  return `Last auto-scan: ${t}, skipped (scan running)`;
+                }
+                return `Last auto-scan: ${t}, ${c?.added ?? 0} new, ${c?.changed ?? 0} changed, ${c?.removed ?? 0} removed`;
+              })()}
+            </p>
+          )}
+
           {(appState?.counts.failed_previews ?? 0) > 0 && (
             <button
               type="button"
@@ -1485,11 +1510,77 @@ export default function App() {
                 backupDialogRef.current?.close();
               }}
               disabled={appState?.scanning}
-              className="w-full rounded-lg border border-amber-500/30 bg-amber-500/15 py-2 font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+              className="w-full min-h-[44px] rounded-lg border border-amber-500/30 bg-amber-500/15 py-2 font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
             >
               Retry {appState!.counts.failed_previews} failed previews
             </button>
           )}
+
+          <div className="border-t border-zinc-800 pt-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-zinc-200">Nightly database backups</span>
+              <button
+                type="button"
+                disabled={backingUp}
+                onClick={() => {
+                  setBackingUp(true);
+                  setRestoreStatus(null);
+                  void createBackup()
+                    .then((res) => {
+                      setBackupsInfo(res);
+                      setRestoreStatus(`Backup created: ${res.backup.name}`);
+                    })
+                    .catch((err) => {
+                      setRestoreStatus(err instanceof Error ? err.message : "Backup failed");
+                    })
+                    .finally(() => setBackingUp(false));
+                }}
+                className="min-h-[36px] rounded-md bg-amber-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+              >
+                {backingUp ? "Backing up..." : "Back up now"}
+              </button>
+            </div>
+            {backupsInfo?.last_backup?.status === "failed" && (
+              <p className="text-[11px] text-red-400">
+                Last backup failed: {backupsInfo.last_backup.error || "integrity check failed"}
+              </p>
+            )}
+            {backupsInfo && backupsInfo.backups.length > 0 ? (
+              <div className="max-h-36 overflow-y-auto rounded-lg bg-zinc-900 border border-zinc-800 divide-y divide-zinc-800/80">
+                {backupsInfo.backups.map((b) => (
+                  <div key={b.name} className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]">
+                    <div className="min-w-0">
+                      <div className="truncate font-mono text-zinc-200">
+                        {new Date(b.created * 1000).toLocaleString([], {
+                          month: "short",
+                          day: "numeric",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                      </div>
+                      <div className="truncate text-[10px] text-zinc-500">{b.name}</div>
+                    </div>
+                    <div className="shrink-0 flex items-center gap-2">
+                      <span className="text-zinc-400 tabular-nums">{formatBytes(b.size)}</span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          b.integrity_ok ? "bg-emerald-500/15 text-emerald-300" : "bg-red-500/15 text-red-300"
+                        }`}
+                      >
+                        {b.integrity_ok ? "Integrity OK" : "Unverified"}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[11px] text-zinc-500">
+                {backupsInfo
+                  ? `No saved backups yet (runs nightly at ${backupsInfo.backup_time}, keeps ${backupsInfo.backup_keep}).`
+                  : "Loading backups..."}
+              </p>
+            )}
+          </div>
 
           <div className="flex gap-2">
             <a

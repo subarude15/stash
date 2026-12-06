@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import mimetypes
 import os
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -78,12 +80,16 @@ def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
         )
     sched_raw = raw.get("schedule") or {}
     rescan_time = str(sched_raw.get("rescan_time", "03:30")).strip()
+    backup_time = str(sched_raw.get("backup_time", "03:00")).strip()
+    backup_keep = max(1, int(sched_raw.get("backup_keep", 14)))
     timezone = str(sched_raw.get("timezone", "America/New_York")).strip()
     _parse_hhmm(rescan_time)
+    _parse_hhmm(backup_time)
     ZoneInfo(timezone)
     return {
         "data_dir": data_dir,
         "cache_dir": cache_dir,
+        "backups_dir": data_dir / "backups",
         "db_path": data_dir / "stash.db",
         "scan_interval_seconds": int(raw.get("scan_interval_seconds", 0)),
         "preview_workers": int(raw.get("preview_workers", 2)),
@@ -92,6 +98,9 @@ def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
         "schedule": {
             "rescan_enabled": bool(sched_raw.get("rescan_enabled", True)),
             "rescan_time": rescan_time,
+            "backup_enabled": bool(sched_raw.get("backup_enabled", True)),
+            "backup_time": backup_time,
+            "backup_keep": backup_keep,
             "timezone": timezone,
         },
     }
@@ -252,6 +261,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
     cfg = load_config(config_path)
     scan_lock = threading.Lock()
     db_lock = threading.Lock()
+    backup_lock = threading.Lock()
     state = {"scanning": False}
     conn = db.connect(cfg["db_path"])
     db.init_db(conn)
@@ -332,6 +342,123 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                     },
                 )
 
+    def list_backups() -> dict[str, Any]:
+        backups_dir: Path = cfg["backups_dir"]
+        with db_lock:
+            verified = set((db.get_meta(conn, "verified_backups") or []))
+            last_backup = db.get_meta(conn, "last_backup")
+        entries: list[dict[str, Any]] = []
+        if backups_dir.is_dir():
+            paths = sorted(
+                backups_dir.glob("stash-*.db.gz"),
+                key=lambda p: (p.stat().st_mtime_ns, p.name),
+                reverse=True,
+            )
+            for p in paths:
+                st = p.stat()
+                entries.append(
+                    {
+                        "name": p.name,
+                        "size": st.st_size,
+                        "created": st.st_mtime,
+                        "integrity_ok": p.name in verified,
+                    }
+                )
+        sched = cfg["schedule"]
+        return {
+            "backups": entries,
+            "last_backup": last_backup,
+            "backup_time": sched["backup_time"],
+            "backup_keep": sched["backup_keep"],
+            "timezone": sched["timezone"],
+        }
+
+    def run_backup_sync(*, _before_check: Any = None) -> dict[str, Any]:
+        with backup_lock:
+            started = time.time()
+            backups_dir: Path = cfg["backups_dir"]
+            backups_dir.mkdir(parents=True, exist_ok=True)
+            tz = ZoneInfo(cfg["schedule"]["timezone"])
+            stamp = datetime.now(tz).strftime("%Y%m%d-%H%M%S")
+            stem = f"stash-{stamp}"
+            suffix = 1
+            while (backups_dir / f"{stem}.db.gz").exists() or (backups_dir / f"{stem}.db").exists():
+                stem = f"stash-{stamp}-{suffix}"
+                suffix += 1
+            db_tmp = backups_dir / f"{stem}.db"
+            gz_path = backups_dir / f"{stem}.db.gz"
+            gz_tmp = backups_dir / f".{stem}.db.gz.tmp"
+            try:
+                with db_lock:
+                    dst = sqlite3.connect(str(db_tmp))
+                    try:
+                        conn.backup(dst)
+                    finally:
+                        dst.close()
+
+                if _before_check is not None:
+                    _before_check(db_tmp)
+
+                chk_conn = sqlite3.connect(str(db_tmp))
+                try:
+                    chk = chk_conn.execute("PRAGMA integrity_check").fetchone()[0]
+                finally:
+                    chk_conn.close()
+                if chk != "ok":
+                    raise ValueError(f"Backup integrity_check failed: {chk}")
+
+                with open(db_tmp, "rb") as src_fh, gzip.open(gz_tmp, "wb") as gz_fh:
+                    shutil.copyfileobj(src_fh, gz_fh)
+                os.replace(gz_tmp, gz_path)
+                db_tmp.unlink(missing_ok=True)
+
+                keep = cfg["schedule"]["backup_keep"]
+                all_files = sorted(
+                    backups_dir.glob("stash-*.db.gz"),
+                    key=lambda p: (p.stat().st_mtime_ns, p.name),
+                    reverse=True,
+                )
+                for old in all_files[keep:]:
+                    old.unlink(missing_ok=True)
+                kept_names = [p.name for p in all_files[:keep]]
+
+                st = gz_path.stat()
+                record = {
+                    "started": started,
+                    "finished": time.time(),
+                    "status": "ok",
+                    "file": gz_path.name,
+                    "size": st.st_size,
+                    "error": None,
+                }
+                with db_lock:
+                    db.set_meta(conn, "last_backup", record)
+                    db.set_meta(conn, "verified_backups", kept_names)
+                return {
+                    "name": gz_path.name,
+                    "size": st.st_size,
+                    "created": st.st_mtime,
+                    "integrity_ok": True,
+                }
+            except Exception as exc:
+                db_tmp.unlink(missing_ok=True)
+                gz_tmp.unlink(missing_ok=True)
+                gz_path.unlink(missing_ok=True)
+                with db_lock:
+                    db.set_meta(
+                        conn,
+                        "last_backup",
+                        {
+                            "started": started,
+                            "finished": time.time(),
+                            "status": "failed",
+                            "file": None,
+                            "size": 0,
+                            "error": str(exc)[:200],
+                        },
+                    )
+                raise
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if scan_on_startup:
@@ -350,12 +477,18 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
         async def _scheduler_loop() -> None:
             sched = cfg["schedule"]
             tz = ZoneInfo(sched["timezone"])
+            last_backup_day: Any = None
             last_rescan_day: Any = None
             while not stop_event.is_set():
-                if not sched["rescan_enabled"]:
-                    return
                 now_local = datetime.now(tz)
-                target = _next_occurrence(now_local, sched["rescan_time"], tz)
+                targets: list[tuple[datetime, str]] = []
+                if sched["backup_enabled"]:
+                    targets.append((_next_occurrence(now_local, sched["backup_time"], tz), "backup"))
+                if sched["rescan_enabled"]:
+                    targets.append((_next_occurrence(now_local, sched["rescan_time"], tz), "rescan"))
+                if not targets:
+                    return
+                target, job_kind = min(targets, key=lambda t: t[0])
                 delay = max(1.0, (target - now_local).total_seconds())
                 try:
                     await asyncio.sleep(min(delay, 3600.0))
@@ -364,11 +497,23 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 cur_local = datetime.now(tz)
                 if cur_local < target:
                     continue
-                if last_rescan_day != cur_local.date():
+                if job_kind == "backup" and last_backup_day != cur_local.date():
+                    last_backup_day = cur_local.date()
+                    try:
+                        await asyncio.to_thread(run_backup_sync)
+                    except Exception:
+                        pass
+                elif job_kind == "rescan" and last_rescan_day != cur_local.date():
                     last_rescan_day = cur_local.date()
-                    await asyncio.to_thread(run_scheduled_scan)
+                    try:
+                        await asyncio.to_thread(run_scheduled_scan)
+                    except Exception:
+                        pass
 
-        sched_task = asyncio.create_task(_scheduler_loop()) if cfg["schedule"]["rescan_enabled"] else None
+        sched = cfg["schedule"]
+        sched_task = (
+            asyncio.create_task(_scheduler_loop()) if (sched["rescan_enabled"] or sched["backup_enabled"]) else None
+        )
         yield
         stop_event.set()
         if sched_task is not None:
@@ -376,11 +521,14 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
             await asyncio.gather(sched_task, return_exceptions=True)
         with scan_lock:
             pass
+        with backup_lock:
+            pass
         conn.close()
 
     app = FastAPI(title="Stash", lifespan=lifespan)
     app.state.run_scan_sync = run_scan_sync
     app.state.run_scheduled_scan = run_scheduled_scan
+    app.state.run_backup_sync = run_backup_sync
     app.state.scan_lock = scan_lock
     app.state.cfg = cfg
 
@@ -480,6 +628,20 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
         if not item:
             raise HTTPException(status_code=404, detail="Item or merge target not found")
         return item
+
+    @app.get("/api/backups")
+    def get_backups() -> dict[str, Any]:
+        return list_backups()
+
+    @app.post("/api/backups")
+    def post_backup() -> dict[str, Any]:
+        try:
+            created = run_backup_sync()
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Backup failed: {exc}") from exc
+        data = list_backups()
+        data["backup"] = created
+        return data
 
     @app.get("/api/backup/db")
     def backup_db() -> FileResponse:

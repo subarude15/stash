@@ -262,6 +262,36 @@ export function triggerScan(retryFailed = false): Promise<{ status: string }> {
   return req(retryFailed ? "/api/scan?retry_failed=true" : "/api/scan", { method: "POST" });
 }
 
+export interface BackupEntry {
+  name: string;
+  size: number;
+  created: number;
+  integrity_ok: boolean;
+}
+
+export interface BackupsResponse {
+  backups: BackupEntry[];
+  last_backup: {
+    started: number;
+    finished: number;
+    status: string;
+    file: string | null;
+    size: number;
+    error: string | null;
+  } | null;
+  backup_time: string;
+  backup_keep: number;
+  timezone: string;
+}
+
+export function fetchBackups(): Promise<BackupsResponse> {
+  return req("/api/backups");
+}
+
+export function createBackup(): Promise<BackupsResponse & { backup: BackupEntry }> {
+  return req("/api/backups", { method: "POST" });
+}
+
 export interface ZipMember {
   name: string;
   size: number;

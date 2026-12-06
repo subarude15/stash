@@ -28,4 +28,7 @@ is_fixture = true
 # [schedule]
 # rescan_enabled = true
 # rescan_time = "03:30"
+# backup_enabled = true
+# backup_time = "03:00"
+# backup_keep = 14
 # timezone = "America/New_York"
