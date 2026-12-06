@@ -9,6 +9,7 @@ import {
   FileCode2,
   FileText,
   FolderArchive,
+  FolderInput,
   Heart,
   Layers,
   Paintbrush,
@@ -36,12 +37,14 @@ interface Props {
   item: Item;
   allTags: string[];
   allGroups: GroupInfo[];
+  writeEnabled?: boolean;
   hasPrev?: boolean;
   hasNext?: boolean;
   onPrev?: () => void;
   onNext?: () => void;
   onClose: () => void;
   onPatch: (payload: PatchPayload) => Promise<void>;
+  onMove?: (item: Item) => void;
   onAddGroup: (groupId: string, itemIds: string[], role?: string) => Promise<void>;
   onRemoveGroup: (groupId: string, itemIds: string[]) => Promise<void>;
   onOpenGroup: (groupId: string) => void;
@@ -62,12 +65,14 @@ export function Inspector({
   item,
   allTags,
   allGroups,
+  writeEnabled = false,
   hasPrev = false,
   hasNext = false,
   onPrev,
   onNext,
   onClose,
   onPatch,
+  onMove,
   onAddGroup,
   onRemoveGroup,
   onOpenGroup,
@@ -673,6 +678,16 @@ export function Inspector({
               </button>
             </div>
           </div>
+          {writeEnabled && item.availability === "present" && onMove && (
+            <button
+              type="button"
+              onClick={() => onMove(item)}
+              className="mt-2 flex items-center justify-center gap-2 w-full min-h-[44px] rounded-md border border-zinc-700 bg-zinc-800 text-zinc-100 font-medium py-2.5 text-xs hover:bg-zinc-700 transition-colors"
+            >
+              <FolderInput className="w-3.5 h-3.5 text-amber-400" />
+              Move to folder…
+            </button>
+          )}
           {item.availability === "present" && (
             <a
               href={downloadUrl(item)}

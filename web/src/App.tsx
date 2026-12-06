@@ -5,6 +5,7 @@ import {
   CheckSquare,
   Database,
   FolderKanban,
+  FolderInput,
   FolderOpen,
   Grid2x2,
   Heart,
@@ -17,9 +18,11 @@ import {
   PanelRight,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   Star,
+  UploadCloud,
   X,
 } from "lucide-react";
 import {
@@ -30,11 +33,15 @@ import {
   createGroup,
   deleteGroup,
   fetchBackups,
+  fetchFileOps,
+  fetchFolders,
   fetchItem,
   fetchItems,
+  fetchOrganizeSuggestions,
   fetchState,
   forgetItems,
   formatBytes,
+  moveItems,
   patchGroup,
   patchItems,
   previewImageUrl,
@@ -42,25 +49,35 @@ import {
   removeGroupItems,
   restoreDb,
   setItemFavorite,
+  skipOrganizeSuggestion,
   triggerScan,
+  undoFileOp,
   type AppState,
   type BackupsResponse,
   type BucketCount,
+  type FileOp,
+  type FolderInfo,
   type GroupType,
   type Item,
   type ItemQuery,
+  type OrganizeSuggestion,
   type PatchPayload,
   type ViewMode,
 } from "./api.ts";
 import { GroupBanner, GroupsDirectory } from "./GroupsView.tsx";
 import { Inspector, KindGlyph } from "./Inspector.tsx";
+import { MoveDialog } from "./MoveDialog.tsx";
+import { OrganizeQueue } from "./OrganizeQueue.tsx";
+import { UploadView } from "./UploadView.tsx";
 import { mergeUpdatedItems, resolveInspectorNav, type InspectorPin } from "./inspectorSession.ts";
 
 function queryFromUrl(): ItemQuery {
   const p = new URLSearchParams(window.location.search);
   const v = p.get("view");
   const view: ViewMode =
-    v === "inbox" || v === "projects" || v === "packs" || v === "ideas" || v === "favorites" ? v : "library";
+    v === "inbox" || v === "upload" || v === "projects" || v === "packs" || v === "ideas" || v === "favorites"
+      ? v
+      : "library";
   const rawTypes = p.getAll("types").flatMap((s) => s.split(",")).map((s) => s.trim()).filter(Boolean);
   const rd = p.get("recent_days") ?? "";
   return {
@@ -134,11 +151,56 @@ export default function App() {
   const [backingUp, setBackingUp] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
+  const [inboxTab, setInboxTab] = useState<"triage" | "organize">("triage");
+  const [orgSuggestions, setOrgSuggestions] = useState<OrganizeSuggestion[]>([]);
+  const [orgLoading, setOrgLoading] = useState(false);
+  const [orgSkippedCount, setOrgSkippedCount] = useState(0);
+  const [orgBusyId, setOrgBusyId] = useState<string | null>(null);
+  const [moveTarget, setMoveTarget] = useState<{ items: Item[]; initialFolder?: string } | null>(null);
+  const [moveFolders, setMoveFolders] = useState<FolderInfo[]>([]);
+  const [groupMovePrompt, setGroupMovePrompt] = useState<{
+    folder: string;
+    itemIds: string[];
+    groupName: string;
+  } | null>(null);
+  const [fileOps, setFileOps] = useState<FileOp[]>([]);
+  const [undoBusyId, setUndoBusyId] = useState<string | null>(null);
+  const [activityError, setActivityError] = useState<string | null>(null);
+
+  const navItems = useMemo(() => {
+    if (!appState?.write_enabled) return NAV_ITEMS;
+    return [
+      NAV_ITEMS[0],
+      NAV_ITEMS[1],
+      { id: "upload" as ViewMode, label: "Upload", icon: UploadCloud },
+      ...NAV_ITEMS.slice(2),
+    ];
+  }, [appState?.write_enabled]);
+
   const searchRef = useRef<HTMLInputElement>(null);
   const filterDialogRef = useRef<HTMLDialogElement>(null);
   const backupDialogRef = useRef<HTMLDialogElement>(null);
   const slashGuardRef = useRef(0);
   const dirtyWhileInspectingRef = useRef(false);
+
+  const refreshOrganize = useCallback(async () => {
+    setOrgLoading(true);
+    try {
+      const res = await fetchOrganizeSuggestions();
+      setOrgSuggestions(res.suggestions);
+      setOrgSkippedCount(res.skipped_count);
+    } catch {
+      setOrgSuggestions([]);
+    } finally {
+      setOrgLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (query.view === "inbox" && appState?.write_enabled) {
+      void refreshOrganize();
+    }
+  }, [query.view, appState?.write_enabled, refreshOrganize]);
 
   const loadData = useCallback(async (q: ItemQuery, quiet = false) => {
     if (!quiet) setLoading(true);
@@ -326,7 +388,14 @@ export default function App() {
   const handleAddGroupItems = useCallback(
     async (groupId: string, itemIds: string[], role = "") => {
       try {
-        await addGroupItems(groupId, itemIds, role);
+        const groupRes = await addGroupItems(groupId, itemIds, role);
+        if (groupRes.suggested_move && groupRes.suggested_move.item_ids.length > 0) {
+          setGroupMovePrompt({
+            folder: groupRes.suggested_move.folder,
+            itemIds: groupRes.suggested_move.item_ids,
+            groupName: groupRes.name,
+          });
+        }
         if (inspectorOpen && activeItem && itemIds.includes(activeItem.id)) {
           const updated = await fetchItem(activeItem.id);
           pinInspectedItem(updated);
@@ -338,6 +407,99 @@ export default function App() {
       }
     },
     [inspectorOpen, activeItem, pinInspectedItem, query, loadData]
+  );
+
+  const openMoveDialog = useCallback(async (targets: Item[], initialFolder = "") => {
+    setMoveTarget({ items: targets, initialFolder });
+    try {
+      const res = await fetchFolders();
+      setMoveFolders(res.folders);
+    } catch {
+      setMoveFolders([]);
+    }
+  }, []);
+
+  const handleMoveSuccess = useCallback(
+    async (movedItems: Item[]) => {
+      if (inspectorOpen && activeItem) {
+        const updated = movedItems.find((m) => m.id === activeItem.id);
+        if (updated) {
+          pinInspectedItem(updated, movedItems);
+        }
+      }
+      await loadData(query, true);
+      if (query.view === "inbox" && appState?.write_enabled) {
+        void refreshOrganize();
+      }
+    },
+    [inspectorOpen, activeItem, pinInspectedItem, loadData, query, appState?.write_enabled, refreshOrganize]
+  );
+
+  const handleApproveOrganize = useCallback(
+    async (sug: OrganizeSuggestion) => {
+      if (!sug.suggested_folder) return;
+      setOrgBusyId(sug.item.id);
+      try {
+        await moveItems([sug.item.id], sug.suggested_folder);
+        if (sug.suggested_tags.length > 0) {
+          await patchItems({ ids: [sug.item.id], add_tags: sug.suggested_tags });
+        }
+        await Promise.all([refreshOrganize(), loadData(query, true)]);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to move suggested item");
+      } finally {
+        setOrgBusyId(null);
+      }
+    },
+    [refreshOrganize, loadData, query]
+  );
+
+  const handleSkipOrganize = useCallback(
+    async (sug: OrganizeSuggestion) => {
+      setOrgBusyId(sug.item.id);
+      try {
+        await skipOrganizeSuggestion(sug.item.id);
+        await refreshOrganize();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to skip item");
+      } finally {
+        setOrgBusyId(null);
+      }
+    },
+    [refreshOrganize]
+  );
+
+  const handleResetSkippedOrganize = useCallback(async () => {
+    try {
+      await skipOrganizeSuggestion(null, true);
+      await refreshOrganize();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to reset skipped suggestions");
+    }
+  }, [refreshOrganize]);
+
+  const handleUndoOp = useCallback(
+    async (opId: string) => {
+      setUndoBusyId(opId);
+      setActivityError(null);
+      try {
+        const res = await undoFileOp(opId);
+        const opsRes = await fetchFileOps(40);
+        setFileOps(opsRes.ops);
+        if (res.item && inspectorOpen && activeItem?.id === res.item.id) {
+          pinInspectedItem(res.item);
+        }
+        await loadData(query, true);
+        if (query.view === "inbox" && appState?.write_enabled) {
+          void refreshOrganize();
+        }
+      } catch (e) {
+        setActivityError(e instanceof Error ? e.message : "Undo failed");
+      } finally {
+        setUndoBusyId(null);
+      }
+    },
+    [inspectorOpen, activeItem, pinInspectedItem, loadData, query, appState?.write_enabled, refreshOrganize]
   );
 
   const handleRemoveGroupItems = useCallback(
@@ -667,7 +829,7 @@ export default function App() {
         </div>
 
         <nav aria-label="Primary" className="flex-1 p-2 space-y-1 overflow-y-auto">
-          {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+          {navItems.map(({ id, label, icon: Icon }) => {
             const active = query.view === id && !query.group_id;
             const count =
               id === "inbox"
@@ -883,12 +1045,16 @@ export default function App() {
               type="button"
               onClick={() => {
                 setRestoreStatus(null);
+                setActivityError(null);
                 setMobileNavOpen(false);
                 backupDialogRef.current?.showModal();
                 void fetchBackups().then(setBackupsInfo).catch(() => {});
+                if (appState?.write_enabled) {
+                  void fetchFileOps(40).then((r) => setFileOps(r.ops)).catch(() => {});
+                }
               }}
               aria-label="Backup and library tools"
-              title="Backup & integrity"
+              title="Backup, activity & integrity"
               className="md:hidden lg:flex min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 p-2 text-zinc-300 hover:bg-zinc-800"
             >
               <Database className="w-3.5 h-3.5" />
@@ -1031,116 +1197,120 @@ export default function App() {
           </div>
 
           {/* Horizontally scrollable quick filter bar (44px touch targets on phone, compact on desktop) */}
-          <div
-            role="region"
-            aria-label="Filter chips"
-            className="flex w-full min-w-0 items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-          >
-            <button
-              type="button"
-              onClick={() => setQuery((p) => ({ ...p, favorite: !p.favorite }))}
-              aria-pressed={query.favorite}
-              className={`min-h-[44px] md:min-h-8 shrink-0 inline-flex items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors ${
-                query.favorite
-                  ? "border-rose-500/60 bg-rose-500/15 text-rose-200"
-                  : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
-              }`}
+          {query.view !== "upload" && (
+            <div
+              role="region"
+              aria-label="Filter chips"
+              className="flex w-full min-w-0 items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             >
-              <Heart className={`w-3.5 h-3.5 ${query.favorite ? "fill-rose-400 text-rose-400" : ""}`} />
-              <span>Favorites</span>
-              <span className="tabular-nums text-[11px] opacity-75">{appState?.counts.favorites ?? 0}</span>
-            </button>
-
-            <select
-              aria-label="Filter by recent"
-              value={query.recent_days}
-              onChange={(e) => setQuery((p) => ({ ...p, recent_days: e.target.value }))}
-              className={`min-h-[44px] md:min-h-8 shrink-0 rounded-full border px-3 text-xs font-medium focus:outline-none focus:border-amber-500 ${
-                query.recent_days
-                  ? "border-amber-500 bg-amber-500/15 text-amber-200"
-                  : "border-zinc-800 bg-zinc-900 text-zinc-300"
-              }`}
-            >
-              <option value="">Recent</option>
-              <option value="7">Recent: 7d</option>
-              <option value="30">Recent: 30d</option>
-              <option value="90">Recent: 90d</option>
-            </select>
-
-            {visibleBuckets.map((b) => {
-              const active = query.types.includes(b.id);
-              return (
-                <button
-                  key={b.id}
-                  type="button"
-                  onClick={() =>
-                    setQuery((p) => ({
-                      ...p,
-                      types: active ? p.types.filter((t) => t !== b.id) : [...p.types, b.id],
-                    }))
-                  }
-                  aria-pressed={active}
-                  className={`min-h-[44px] md:min-h-8 shrink-0 inline-flex items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors ${
-                    active
-                      ? "border-amber-500 bg-amber-500/15 text-amber-200"
-                      : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
-                  }`}
-                >
-                  <span>{b.label}</span>
-                  <span className="tabular-nums text-[11px] opacity-75">{b.count}</span>
-                </button>
-              );
-            })}
-
-            <select
-              aria-label="Sort results"
-              value={query.q.trim() ? query.sort : query.sort === "relevance" ? "newest" : query.sort}
-              onChange={(e) => setQuery((p) => ({ ...p, sort: e.target.value }))}
-              className="min-h-[44px] md:min-h-8 shrink-0 rounded-full border border-zinc-800 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 focus:outline-none focus:border-amber-500"
-            >
-              {query.q.trim() && <option value="relevance">Sort: Relevance</option>}
-              <option value="newest">Sort: Newest</option>
-              <option value="name">Sort: Name</option>
-              <option value="size">Sort: Size</option>
-            </select>
-
-            {hasAnyFilter && (
               <button
                 type="button"
-                onClick={clearFilters}
-                aria-label="Clear all filters"
-                className="min-h-[44px] md:min-h-8 shrink-0 inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
-              >
-                <X className="w-3.5 h-3.5" />
-                <span>Clear</span>
-              </button>
-            )}
-          </div>
-
-          {/* Desktop/tablet secondary filter bar */}
-          <div className="hidden md:flex flex-wrap items-center gap-2">
-            {filterSelects}
-            {(appState?.counts.duplicates ?? 0) > 0 && (
-              <button
-                type="button"
-                onClick={() => setQuery((p) => ({ ...p, duplicates: !p.duplicates }))}
-                aria-pressed={query.duplicates}
-                className={`rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
-                  query.duplicates
-                    ? "border-amber-500 bg-amber-500/15 text-amber-300"
+                onClick={() => setQuery((p) => ({ ...p, favorite: !p.favorite }))}
+                aria-pressed={query.favorite}
+                className={`min-h-[44px] md:min-h-8 shrink-0 inline-flex items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors ${
+                  query.favorite
+                    ? "border-rose-500/60 bg-rose-500/15 text-rose-200"
                     : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
                 }`}
               >
-                Duplicates ({appState!.counts.duplicates})
+                <Heart className={`w-3.5 h-3.5 ${query.favorite ? "fill-rose-400 text-rose-400" : ""}`} />
+                <span>Favorites</span>
+                <span className="tabular-nums text-[11px] opacity-75">{appState?.counts.favorites ?? 0}</span>
               </button>
-            )}
-            <span className="ml-auto text-xs text-zinc-500 tabular-nums">
-              {total} {total === 1 ? "item" : "items"}
-            </span>
-          </div>
+
+              <select
+                aria-label="Filter by recent"
+                value={query.recent_days}
+                onChange={(e) => setQuery((p) => ({ ...p, recent_days: e.target.value }))}
+                className={`min-h-[44px] md:min-h-8 shrink-0 rounded-full border px-3 text-xs font-medium focus:outline-none focus:border-amber-500 ${
+                  query.recent_days
+                    ? "border-amber-500 bg-amber-500/15 text-amber-200"
+                    : "border-zinc-800 bg-zinc-900 text-zinc-300"
+                }`}
+              >
+                <option value="">Recent</option>
+                <option value="7">Recent: 7d</option>
+                <option value="30">Recent: 30d</option>
+                <option value="90">Recent: 90d</option>
+              </select>
+
+              {visibleBuckets.map((b) => {
+                const active = query.types.includes(b.id);
+                return (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() =>
+                      setQuery((p) => ({
+                        ...p,
+                        types: active ? p.types.filter((t) => t !== b.id) : [...p.types, b.id],
+                      }))
+                    }
+                    aria-pressed={active}
+                    className={`min-h-[44px] md:min-h-8 shrink-0 inline-flex items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors ${
+                      active
+                        ? "border-amber-500 bg-amber-500/15 text-amber-200"
+                        : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                    }`}
+                  >
+                    <span>{b.label}</span>
+                    <span className="tabular-nums text-[11px] opacity-75">{b.count}</span>
+                  </button>
+                );
+              })}
+
+              <select
+                aria-label="Sort results"
+                value={query.q.trim() ? query.sort : query.sort === "relevance" ? "newest" : query.sort}
+                onChange={(e) => setQuery((p) => ({ ...p, sort: e.target.value }))}
+                className="min-h-[44px] md:min-h-8 shrink-0 rounded-full border border-zinc-800 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 focus:outline-none focus:border-amber-500"
+              >
+                {query.q.trim() && <option value="relevance">Sort: Relevance</option>}
+                <option value="newest">Sort: Newest</option>
+                <option value="name">Sort: Name</option>
+                <option value="size">Sort: Size</option>
+              </select>
+
+              {hasAnyFilter && (
+                <button
+                  type="button"
+                  onClick={clearFilters}
+                  aria-label="Clear all filters"
+                  className="min-h-[44px] md:min-h-8 shrink-0 inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Clear</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Desktop/tablet secondary filter bar */}
+          {query.view !== "upload" && (
+            <div className="hidden md:flex flex-wrap items-center gap-2">
+              {filterSelects}
+              {(appState?.counts.duplicates ?? 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setQuery((p) => ({ ...p, duplicates: !p.duplicates }))}
+                  aria-pressed={query.duplicates}
+                  className={`rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
+                    query.duplicates
+                      ? "border-amber-500 bg-amber-500/15 text-amber-300"
+                      : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                  }`}
+                >
+                  Duplicates ({appState!.counts.duplicates})
+                </button>
+              )}
+              <span className="ml-auto text-xs text-zinc-500 tabular-nums">
+                {total} {total === 1 ? "item" : "items"}
+              </span>
+            </div>
+          )}
 
           {/* Secondary active filter pills (kind/app/tag/ext/review/availability/duplicates) */}
-          {secondaryFilters.length > 0 && (
+          {query.view !== "upload" && secondaryFilters.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
               {secondaryFilters.map((f) => (
                 <button
@@ -1194,6 +1364,37 @@ export default function App() {
             </button>
           </div>
         ))}
+        {groupMovePrompt && (
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-amber-500/10 border-b border-amber-500/30 px-4 py-2 text-xs text-amber-100">
+            <span>
+              Most items in <strong>{groupMovePrompt.groupName}</strong> live in{" "}
+              <code className="font-mono text-amber-300">{groupMovePrompt.folder || "Library root"}</code>. Move added{" "}
+              {groupMovePrompt.itemIds.length === 1 ? "item" : `${groupMovePrompt.itemIds.length} items`} there too?
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  const p = groupMovePrompt;
+                  setGroupMovePrompt(null);
+                  void moveItems(p.itemIds, p.folder)
+                    .then((res) => handleMoveSuccess(res.items))
+                    .catch((e) => setError(e instanceof Error ? e.message : "Failed to move"));
+                }}
+                className="min-h-[36px] rounded bg-amber-500 px-3 py-1 text-xs font-medium text-zinc-950 hover:bg-amber-400"
+              >
+                Move there
+              </button>
+              <button
+                type="button"
+                onClick={() => setGroupMovePrompt(null)}
+                className="min-h-[36px] rounded bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-700"
+              >
+                Keep here
+              </button>
+            </div>
+          </div>
+        )}
         {error && (
           <div className="flex items-center justify-between bg-red-500/15 border-b border-red-500/30 px-4 py-2 text-xs text-red-200">
             <span>{error}</span>
@@ -1205,7 +1406,67 @@ export default function App() {
 
         {/* Main scrollable workspace */}
         <main className="flex-1 overflow-y-auto p-3 md:p-4 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-16">
-          {(query.view === "projects" || query.view === "packs") && !query.group_id ? (
+          {query.view === "inbox" && !query.group_id && appState?.write_enabled && (
+            <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-1 mb-3 gap-1">
+              <button
+                type="button"
+                onClick={() => setInboxTab("triage")}
+                className={`min-h-[40px] md:min-h-8 rounded-md px-3 text-xs font-medium transition-colors ${
+                  inboxTab === "triage" ? "bg-zinc-800 text-amber-300" : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                Review inbox ({appState.counts.inbox})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setInboxTab("organize");
+                  void refreshOrganize();
+                }}
+                className={`min-h-[40px] md:min-h-8 rounded-md px-3 text-xs font-medium transition-colors ${
+                  inboxTab === "organize" ? "bg-zinc-800 text-amber-300" : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                Suggest a home ({orgSuggestions.length})
+              </button>
+            </div>
+          )}
+
+          {query.view === "upload" ? (
+            appState?.write_enabled ? (
+              <UploadView
+                allTags={allTagNames}
+                allGroups={appState.groups}
+                maxUploadMb={appState.max_upload_mb}
+                onUploaded={() => loadData(query, true)}
+                onOpenItem={(it) => {
+                  setQuery((p) => ({ ...p, view: "library", group_id: "" }));
+                  setSelectedIds([it.id]);
+                  setInspectorOpen(true);
+                }}
+              />
+            ) : (
+              <div className="py-16 text-center text-xs text-zinc-400">
+                Uploads are disabled. Enable <code className="text-amber-300">[write]</code> in <code className="text-amber-300">stash.toml</code> to save files from the browser.
+              </div>
+            )
+          ) : query.view === "inbox" && !query.group_id && appState?.write_enabled && inboxTab === "organize" ? (
+            <OrganizeQueue
+              suggestions={orgSuggestions}
+              loading={orgLoading}
+              skippedCount={orgSkippedCount}
+              busyId={orgBusyId}
+              onApprove={(sug) => void handleApproveOrganize(sug)}
+              onChange={(sug) => void openMoveDialog([sug.item], sug.suggested_folder)}
+              onSkip={(sug) => void handleSkipOrganize(sug)}
+              onResetSkipped={() => void handleResetSkippedOrganize()}
+              onInspect={(it) => {
+                setPinnedSession(null);
+                setSelectedIds([it.id]);
+                setInspectorOpen(true);
+              }}
+            />
+          ) : (query.view === "projects" || query.view === "packs") && !query.group_id ? (
             <GroupsDirectory
               type={query.view === "projects" ? "project" : "pack"}
               groups={appState?.groups ?? []}
@@ -1427,12 +1688,14 @@ export default function App() {
             item={activeItem}
             allTags={allTagNames}
             allGroups={appState?.groups ?? []}
+            writeEnabled={Boolean(appState?.write_enabled)}
             hasPrev={prevId !== null}
             hasNext={nextId !== null}
             onPrev={goPrev}
             onNext={goNext}
             onClose={closeInspector}
             onPatch={handlePatch}
+            onMove={(it) => void openMoveDialog([it])}
             onAddGroup={handleAddGroupItems}
             onRemoveGroup={handleRemoveGroupItems}
             onOpenGroup={(gid) => {
@@ -1453,12 +1716,14 @@ export default function App() {
               item={activeItem}
               allTags={allTagNames}
               allGroups={appState?.groups ?? []}
+              writeEnabled={Boolean(appState?.write_enabled)}
               hasPrev={prevId !== null}
               hasNext={nextId !== null}
               onPrev={goPrev}
               onNext={goNext}
               onClose={closeInspector}
               onPatch={handlePatch}
+              onMove={(it) => void openMoveDialog([it])}
               onAddGroup={handleAddGroupItems}
               onRemoveGroup={handleRemoveGroupItems}
               onOpenGroup={(gid) => {
@@ -1555,6 +1820,19 @@ export default function App() {
           >
             Defer
           </button>
+          {appState?.write_enabled && (
+            <button
+              type="button"
+              onClick={() => {
+                const targets = items.filter((it) => selectedIds.includes(it.id) && it.availability === "present");
+                if (targets.length > 0) void openMoveDialog(targets);
+              }}
+              className="rounded-md bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700 inline-flex items-center gap-1"
+            >
+              <FolderInput className="w-3.5 h-3.5 text-amber-400" />
+              Move…
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -1574,7 +1852,7 @@ export default function App() {
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 inset-x-0 z-20 flex items-center justify-around border-t border-zinc-800 bg-zinc-950/95 backdrop-blur pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]"
       >
-        {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+        {navItems.map(({ id, label, icon: Icon }) => {
           const active = query.view === id && !query.group_id;
           return (
             <button
@@ -1585,12 +1863,12 @@ export default function App() {
                 setQuery((p) => ({ ...p, view: id, group_id: "" }));
               }}
               aria-current={active ? "page" : undefined}
-              className={`flex flex-col items-center justify-center min-h-[48px] px-2.5 py-1.5 text-[11px] ${
+              className={`flex-1 min-w-0 flex flex-col items-center justify-center min-h-[48px] px-1 py-1.5 text-[10px] ${
                 active ? "text-amber-400 font-medium" : "text-zinc-400"
               }`}
             >
-              <Icon className="w-5 h-5 mb-0.5" />
-              <span>{label}</span>
+              <Icon className="w-5 h-5 mb-0.5 shrink-0" />
+              <span className="truncate max-w-full">{label}</span>
             </button>
           );
         })}
@@ -1820,6 +2098,49 @@ export default function App() {
             )}
           </div>
 
+          {appState?.write_enabled && (
+            <div className="border-t border-zinc-800 pt-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-zinc-200">Recent file activity</span>
+                <span className="text-[11px] text-zinc-500">Uploads, moves &amp; undos</span>
+              </div>
+              {activityError && <p className="text-[11px] text-red-400">{activityError}</p>}
+              {fileOps.length > 0 ? (
+                <div className="max-h-44 overflow-y-auto rounded-lg bg-zinc-900 border border-zinc-800 divide-y divide-zinc-800/80">
+                  {fileOps.map((op) => (
+                    <div key={op.id} className="flex items-center justify-between gap-2 px-2.5 py-2 text-[11px]">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="uppercase font-mono text-[10px] text-amber-300">{op.op}</span>
+                          <span className="truncate font-medium text-zinc-200">
+                            {op.item_title || op.dst.split("/").pop()}
+                          </span>
+                          {op.undone && <span className="text-[10px] text-zinc-500">(undone)</span>}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-zinc-400">
+                          {op.src ? `${op.src} → ${op.dst}` : op.dst}
+                        </div>
+                      </div>
+                      {op.op === "move" && !op.undone && (
+                        <button
+                          type="button"
+                          disabled={undoBusyId === op.id}
+                          onClick={() => void handleUndoOp(op.id)}
+                          className="shrink-0 min-h-[36px] inline-flex items-center gap-1 rounded bg-zinc-800 px-2.5 text-[11px] font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          {undoBusyId === op.id ? "Undoing..." : "Undo"}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-[11px] text-zinc-500">No uploads or folder moves recorded yet.</p>
+              )}
+            </div>
+          )}
+
           <div className="flex gap-2">
             <a
               href="/api/backup/db"
@@ -1864,6 +2185,15 @@ export default function App() {
           </div>
         </div>
       </dialog>
+
+      <MoveDialog
+        open={moveTarget !== null}
+        items={moveTarget?.items ?? []}
+        folders={moveFolders}
+        initialFolder={moveTarget?.initialFolder ?? ""}
+        onClose={() => setMoveTarget(null)}
+        onMoved={handleMoveSuccess}
+      />
     </div>
   );
 }

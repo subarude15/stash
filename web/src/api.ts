@@ -1,4 +1,4 @@
-export type ViewMode = "library" | "inbox" | "projects" | "packs" | "ideas" | "favorites";
+export type ViewMode = "library" | "inbox" | "upload" | "projects" | "packs" | "ideas" | "favorites";
 export type GroupType = "collection" | "project" | "pack";
 
 export const KINDS = [
@@ -50,6 +50,12 @@ export interface GroupInfo {
   preview_item_ext?: string | null;
   item_count: number;
   created: number;
+  suggested_move?: {
+    folder: string;
+    count: number;
+    total: number;
+    item_ids: string[];
+  };
 }
 
 export interface ReconcileCandidate {
@@ -107,6 +113,9 @@ export interface BucketCount {
 
 export interface AppState {
   scanning: boolean;
+  write_enabled: boolean;
+  loose_folders: string[];
+  max_upload_mb: number;
   roots: RootInfo[];
   counts: {
     total: number;
@@ -360,4 +369,148 @@ export function formatBytes(bytes: number): string {
     val /= 1024;
   }
   return `${bytes} B`;
+}
+
+export interface FolderInfo {
+  path: string;
+  name: string;
+  depth: number;
+  item_count: number;
+  total_count: number;
+  recent_count: number;
+  last_used: number;
+}
+
+export interface UploadSuggestionResponse {
+  folder: string;
+  tags: string[];
+  reason: string;
+  files: {
+    filename: string;
+    folder: string;
+    tags: string[];
+    kind: string;
+    score: number;
+    confidence: string;
+    reason: string;
+  }[];
+}
+
+export interface OrganizeSuggestion {
+  item: Item;
+  current_folder: string;
+  suggested_folder: string;
+  suggested_tags: string[];
+  score: number;
+  confidence: string;
+  reason: string;
+}
+
+export interface FileOp {
+  id: string;
+  op: "upload" | "move" | "undo";
+  src: string;
+  dst: string;
+  item_id: string | null;
+  item_title?: string | null;
+  item_ext?: string | null;
+  item_availability?: string | null;
+  ts: number;
+  undone: boolean;
+}
+
+export function fetchFolders(): Promise<{ write_enabled: boolean; folders: FolderInfo[] }> {
+  return req("/api/folders");
+}
+
+export function fetchUploadSuggestions(filenames: string[]): Promise<UploadSuggestionResponse> {
+  return req("/api/upload/suggest", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ filenames }),
+  });
+}
+
+export function uploadSingleFile(
+  file: File,
+  opts: {
+    folder: string;
+    new_subfolder?: string;
+    tags: string[];
+    group_id?: string;
+    note?: string;
+  },
+  onProgress?: (pct: number) => void
+): Promise<{ items: Item[]; ops: FileOp[] }> {
+  return new Promise((resolve, reject) => {
+    const fd = new FormData();
+    fd.append("files", file);
+    fd.append("folder", opts.folder);
+    if (opts.new_subfolder?.trim()) fd.append("new_subfolder", opts.new_subfolder.trim());
+    if (opts.tags.length > 0) fd.append("tags", opts.tags.join(", "));
+    if (opts.group_id) fd.append("group_id", opts.group_id);
+    if (opts.note?.trim()) fd.append("note", opts.note.trim());
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/upload");
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as { items: Item[]; ops: FileOp[] });
+        } catch {
+          reject(new Error("Invalid upload response"));
+        }
+      } else {
+        try {
+          const parsed = JSON.parse(xhr.responseText) as { detail?: string };
+          reject(new Error(parsed.detail || `HTTP ${xhr.status}`));
+        } catch {
+          reject(new Error(xhr.responseText || `HTTP ${xhr.status}`));
+        }
+      }
+    };
+    xhr.onerror = () => reject(new Error("Network error during upload"));
+    xhr.send(fd);
+  });
+}
+
+export function moveItems(
+  itemIds: string[],
+  folder: string,
+  newSubfolder = ""
+): Promise<{ items: Item[]; ops: FileOp[] }> {
+  return req("/api/items/move", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ item_ids: itemIds, folder, new_subfolder: newSubfolder }),
+  });
+}
+
+export function fetchOrganizeSuggestions(): Promise<{
+  loose_folders: string[];
+  suggestions: OrganizeSuggestion[];
+  skipped_count: number;
+}> {
+  return req("/api/organize/suggestions");
+}
+
+export function skipOrganizeSuggestion(itemId: string | null, reset = false): Promise<{ skipped_count: number }> {
+  return req("/api/organize/skip", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ item_id: itemId, reset }),
+  });
+}
+
+export function fetchFileOps(limit = 50): Promise<{ ops: FileOp[] }> {
+  return req(`/api/file-ops?limit=${limit}`);
+}
+
+export function undoFileOp(opId: string): Promise<{ status: string; op: FileOp; undo_op: FileOp; item: Item | null }> {
+  return req(`/api/file-ops/${opId}/undo`, { method: "POST" });
 }
