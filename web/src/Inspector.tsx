@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   FileCode2,
@@ -34,6 +36,10 @@ interface Props {
   item: Item;
   allTags: string[];
   allGroups: GroupInfo[];
+  hasPrev?: boolean;
+  hasNext?: boolean;
+  onPrev?: () => void;
+  onNext?: () => void;
   onClose: () => void;
   onPatch: (payload: PatchPayload) => Promise<void>;
   onAddGroup: (groupId: string, itemIds: string[], role?: string) => Promise<void>;
@@ -56,6 +62,10 @@ export function Inspector({
   item,
   allTags,
   allGroups,
+  hasPrev = false,
+  hasNext = false,
+  onPrev,
+  onNext,
   onClose,
   onPatch,
   onAddGroup,
@@ -73,6 +83,7 @@ export function Inspector({
   const [confirmForget, setConfirmForget] = useState(false);
   const [members, setMembers] = useState<{ items: ZipMember[]; total: number } | null>(null);
   const [membersLoading, setMembersLoading] = useState(false);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const isZipBased = ["zip", "procreate", "brush", "brushset"].includes(item.ext.toLowerCase());
 
@@ -85,6 +96,22 @@ export function Inspector({
     setPickRole("");
     setConfirmForget(false);
   }, [item.id, item.title, item.notes]);
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) return;
+      if (e.key === "ArrowLeft" && hasPrev && onPrev) {
+        e.preventDefault();
+        onPrev();
+      } else if (e.key === "ArrowRight" && hasNext && onNext) {
+        e.preventDefault();
+        onNext();
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [hasPrev, hasNext, onPrev, onNext]);
 
   useEffect(() => {
     setMembers(null);
@@ -156,14 +183,38 @@ export function Inspector({
       aria-label="Asset inspector"
       className="flex flex-col h-full bg-zinc-900 border-l border-zinc-800 text-zinc-100 overflow-y-auto"
     >
-      <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800 shrink-0">
-        <span className="text-xs font-medium uppercase tracking-wider text-zinc-400">Inspector</span>
+      <div className="sticky top-0 z-10 flex items-center justify-between gap-2 px-4 pb-2.5 pt-[max(0.75rem,env(safe-area-inset-top))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] border-b border-zinc-800 bg-zinc-900/95 backdrop-blur shrink-0">
+        <div className="flex items-center gap-1">
+          {(onPrev || onNext) && (
+            <>
+              <button
+                type="button"
+                onClick={onPrev}
+                disabled={!hasPrev}
+                aria-label="Previous item"
+                className="flex items-center justify-center min-w-[44px] min-h-[44px] lg:min-w-8 lg:min-h-8 rounded-md text-zinc-300 hover:bg-zinc-800 disabled:opacity-30"
+              >
+                <ChevronLeft className="w-5 h-5 lg:w-4 lg:h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={onNext}
+                disabled={!hasNext}
+                aria-label="Next item"
+                className="flex items-center justify-center min-w-[44px] min-h-[44px] lg:min-w-8 lg:min-h-8 rounded-md text-zinc-300 hover:bg-zinc-800 disabled:opacity-30"
+              >
+                <ChevronRight className="w-5 h-5 lg:w-4 lg:h-4" />
+              </button>
+            </>
+          )}
+          <span className="text-xs font-medium uppercase tracking-wider text-zinc-400 pl-1">Details</span>
+        </div>
         <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={() => void onPatch({ ids: [item.id], favorite: !item.favorite })}
             aria-label={item.favorite ? "Remove from favorites" : "Add to favorites"}
-            className={`p-2 rounded-md hover:bg-zinc-800 transition-colors ${
+            className={`flex items-center justify-center min-w-[44px] min-h-[44px] lg:min-w-8 lg:min-h-8 rounded-md hover:bg-zinc-800 transition-colors ${
               item.favorite ? "text-amber-400" : "text-zinc-400"
             }`}
           >
@@ -173,16 +224,35 @@ export function Inspector({
             type="button"
             onClick={onClose}
             aria-label="Close inspector"
-            className="p-2 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800"
+            className="flex items-center justify-center gap-1 min-w-[44px] min-h-[44px] lg:min-w-8 lg:min-h-8 px-2.5 lg:px-2 rounded-md bg-zinc-800/80 lg:bg-transparent text-zinc-200 lg:text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800"
           >
             <X className="w-4 h-4" />
+            <span className="lg:hidden text-xs font-medium">Close</span>
           </button>
         </div>
       </div>
 
-      <div className="p-4 space-y-5">
-        {/* Large uncropped preview */}
-        <div className="relative flex items-center justify-center rounded-lg bg-zinc-800/70 border border-zinc-800 aspect-[4/3] overflow-hidden p-2">
+      <div className="p-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-5">
+        {/* Large uncropped preview with swipe & arrow support */}
+        <div
+          onTouchStart={(e) => {
+            const t = e.changedTouches[0];
+            touchStartRef.current = { x: t.clientX, y: t.clientY };
+          }}
+          onTouchEnd={(e) => {
+            const start = touchStartRef.current;
+            touchStartRef.current = null;
+            if (!start) return;
+            const t = e.changedTouches[0];
+            const dx = t.clientX - start.x;
+            const dy = t.clientY - start.y;
+            if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+              if (dx > 0 && hasPrev && onPrev) onPrev();
+              else if (dx < 0 && hasNext && onNext) onNext();
+            }
+          }}
+          className="relative flex items-center justify-center rounded-lg bg-zinc-800/70 border border-zinc-800 aspect-[4/3] overflow-hidden p-2 touch-pan-y"
+        >
           {imgUrl ? (
             <img src={imgUrl} alt={item.title} className="max-w-full max-h-full object-contain rounded" />
           ) : (
@@ -612,7 +682,7 @@ export function Inspector({
                 type="button"
                 onClick={() => void copyPath()}
                 aria-label="Copy path"
-                className="shrink-0 rounded bg-zinc-800 p-1.5 text-zinc-300 hover:bg-zinc-700"
+                className="shrink-0 flex items-center justify-center min-w-[44px] min-h-[44px] lg:min-w-8 lg:min-h-8 rounded bg-zinc-800 p-2 text-zinc-300 hover:bg-zinc-700"
               >
                 {copied ? <Check className="w-3.5 h-3.5 text-amber-400" /> : <Copy className="w-3.5 h-3.5" />}
               </button>
@@ -622,7 +692,7 @@ export function Inspector({
             <a
               href={downloadUrl(item)}
               download
-              className="mt-2 flex items-center justify-center gap-2 w-full rounded-md bg-zinc-100 text-zinc-950 font-medium py-2 text-xs hover:bg-white transition-colors"
+              className="mt-2 flex items-center justify-center gap-2 w-full min-h-[44px] rounded-md bg-zinc-100 text-zinc-950 font-medium py-2.5 text-xs hover:bg-white transition-colors"
             >
               <Download className="w-3.5 h-3.5" />
               Download original

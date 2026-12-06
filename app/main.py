@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import sqlite3
 import tempfile
@@ -21,6 +22,8 @@ from starlette.background import BackgroundTask
 from . import db
 from .previews import list_zip_members, thumb_paths
 from .scanner import DEFAULT_EXCLUDES, scan_all
+
+mimetypes.add_type("application/manifest+json", ".webmanifest")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIST = REPO_ROOT / "web" / "dist"

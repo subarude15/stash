@@ -20,7 +20,7 @@ services:
     ports:
       # Localhost-only by default (ideal when Cloudflare Tunnel runs on the host).
       # Set STASH_BIND=0.0.0.0 in .env only if you want direct LAN access without internet.
-      - "${STASH_BIND:-127.0.0.1}:8000:8000"
+      - "${STASH_BIND:-127.0.0.1}:${STASH_HOST_PORT:-8000}:8000"
     volumes:
       # Keep /data on local NAS storage (never on an SMB/NFS network share).
       - ./data:/data:rw

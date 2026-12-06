@@ -11,6 +11,7 @@ import {
   Layers,
   LayoutList,
   Lightbulb,
+  Menu,
   Package,
   PanelRight,
   Plus,
@@ -111,6 +112,7 @@ export default function App() {
   const [newCollectionName, setNewCollectionName] = useState("");
   const [showNewCollection, setShowNewCollection] = useState(false);
   const [restoreStatus, setRestoreStatus] = useState<string | null>(null);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const searchRef = useRef<HTMLInputElement>(null);
   const filterDialogRef = useRef<HTMLDialogElement>(null);
@@ -158,6 +160,16 @@ export default function App() {
     () => (selectedIds.length === 1 ? items.find((i) => i.id === selectedIds[0]) ?? null : null),
     [items, selectedIds]
   );
+  const activeIndex = useMemo(
+    () => (activeItem ? items.findIndex((i) => i.id === activeItem.id) : -1),
+    [items, activeItem]
+  );
+  const goPrev = useCallback(() => {
+    if (activeIndex > 0) setSelectedIds([items[activeIndex - 1].id]);
+  }, [activeIndex, items]);
+  const goNext = useCallback(() => {
+    if (activeIndex >= 0 && activeIndex < items.length - 1) setSelectedIds([items[activeIndex + 1].id]);
+  }, [activeIndex, items]);
 
   const handlePatch = useCallback(
     async (payload: PatchPayload) => {
@@ -476,18 +488,42 @@ export default function App() {
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-zinc-950 text-zinc-100">
-      {/* Desktop sidebar (>=1024px) & Tablet icon rail (768px-1023px) */}
-      <aside className="hidden md:flex flex-col w-16 lg:w-56 shrink-0 border-r border-zinc-800 bg-zinc-950">
-        <div className="flex items-center justify-center lg:justify-between px-3 lg:px-4 h-14 border-b border-zinc-800/80">
+      {/* Mobile drawer backdrop (<768px) */}
+      {mobileNavOpen && (
+        <div
+          className="md:hidden fixed inset-0 z-40 bg-black/60"
+          onClick={() => setMobileNavOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Slide-out drawer (<768px), tablet icon rail (768-1023px), desktop sidebar (>=1024px) */}
+      <aside
+        aria-label="Library navigation"
+        className={`fixed inset-y-0 left-0 z-50 w-72 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] flex flex-col border-r border-zinc-800 bg-zinc-950 transition-transform duration-200 md:static md:translate-x-0 md:pt-0 md:pb-0 md:pl-0 md:w-16 lg:w-56 shrink-0 ${
+          mobileNavOpen ? "translate-x-0" : "-translate-x-full md:translate-x-0"
+        }`}
+      >
+        <div className="flex items-center justify-between md:justify-center lg:justify-between px-4 md:px-3 lg:px-4 h-14 border-b border-zinc-800/80">
           <div className="flex items-center gap-2.5">
             <img src="/icon.svg" alt="" className="w-6 h-6 shrink-0" />
-            <span className="hidden lg:inline font-semibold tracking-tight text-sm">Stash</span>
+            <span className="md:hidden lg:inline font-semibold tracking-tight text-sm">Stash</span>
           </div>
-          {hasFixtureRoot && (
-            <span className="hidden lg:inline-flex items-center rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-              Fixture library
-            </span>
-          )}
+          <div className="flex items-center gap-2">
+            {hasFixtureRoot && (
+              <span className="md:hidden lg:inline-flex items-center rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                Fixture library
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(false)}
+              aria-label="Close menu"
+              className="md:hidden flex items-center justify-center w-11 h-11 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <nav aria-label="Primary" className="flex-1 p-2 space-y-1 overflow-y-auto">
@@ -510,10 +546,11 @@ export default function App() {
                 onClick={() => {
                   setSelectedIds([]);
                   setQuery((p) => ({ ...p, view: id, group_id: "" }));
+                  setMobileNavOpen(false);
                 }}
                 title={label}
                 aria-current={active ? "page" : undefined}
-                className={`w-full flex items-center justify-center lg:justify-between rounded-lg px-2.5 py-2 text-sm transition-colors ${
+                className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between md:justify-center lg:justify-between rounded-lg px-2.5 py-2 text-sm transition-colors ${
                   active
                     ? "bg-zinc-800/90 text-zinc-100 font-medium"
                     : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900"
@@ -521,11 +558,11 @@ export default function App() {
               >
                 <span className="flex items-center gap-2.5">
                   <Icon className={`w-4 h-4 shrink-0 ${active ? "text-amber-400" : ""}`} />
-                  <span className="hidden lg:inline">{label}</span>
+                  <span className="md:hidden lg:inline">{label}</span>
                 </span>
                 {typeof count === "number" && (
                   <span
-                    className={`hidden lg:inline text-[11px] tabular-nums ${
+                    className={`md:hidden lg:inline text-[11px] tabular-nums ${
                       id === "inbox" && count > 0
                         ? "rounded-full bg-amber-500/20 text-amber-300 px-1.5 py-0.5"
                         : "text-zinc-500"
@@ -543,10 +580,11 @@ export default function App() {
             onClick={() => {
               setSelectedIds([]);
               setQuery((p) => ({ ...p, view: "favorites", group_id: "" }));
+              setMobileNavOpen(false);
             }}
             title="Favorites"
             aria-current={query.view === "favorites" && !query.group_id ? "page" : undefined}
-            className={`w-full flex items-center justify-center lg:justify-between rounded-lg px-2.5 py-2 text-sm transition-colors ${
+            className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between md:justify-center lg:justify-between rounded-lg px-2.5 py-2 text-sm transition-colors ${
               query.view === "favorites" && !query.group_id
                 ? "bg-zinc-800/90 text-zinc-100 font-medium"
                 : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900"
@@ -554,22 +592,22 @@ export default function App() {
           >
             <span className="flex items-center gap-2.5">
               <Star className={`w-4 h-4 shrink-0 ${query.view === "favorites" ? "text-amber-400" : ""}`} />
-              <span className="hidden lg:inline">Favorites</span>
+              <span className="md:hidden lg:inline">Favorites</span>
             </span>
-            <span className="hidden lg:inline text-[11px] tabular-nums text-zinc-500">
+            <span className="md:hidden lg:inline text-[11px] tabular-nums text-zinc-500">
               {appState?.counts.favorites ?? 0}
             </span>
           </button>
 
           {/* Collections */}
-          <div className="hidden lg:block pt-4 px-2">
+          <div className="md:hidden lg:block pt-4 px-2">
             <div className="flex items-center justify-between mb-1.5">
               <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">Collections</span>
               <button
                 type="button"
                 onClick={() => setShowNewCollection((v) => !v)}
                 aria-label="New collection"
-                className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 hover:bg-zinc-900"
+                className="flex items-center justify-center min-w-[36px] min-h-[36px] lg:min-w-0 lg:min-h-0 p-0.5 rounded text-zinc-500 hover:text-zinc-200 hover:bg-zinc-900"
               >
                 <Plus className="w-3.5 h-3.5" />
               </button>
@@ -603,8 +641,11 @@ export default function App() {
                   <button
                     key={c.id}
                     type="button"
-                    onClick={() => setQuery((p) => ({ ...p, view: "library", group_id: p.group_id === c.id ? "" : c.id }))}
-                    className={`w-full flex items-center justify-between rounded px-2 py-1 text-xs transition-colors ${
+                    onClick={() => {
+                      setQuery((p) => ({ ...p, view: "library", group_id: p.group_id === c.id ? "" : c.id }));
+                      setMobileNavOpen(false);
+                    }}
+                    className={`w-full min-h-[40px] lg:min-h-0 flex items-center justify-between rounded px-2 py-1 text-xs transition-colors ${
                       query.group_id === c.id
                         ? "bg-amber-500/15 text-amber-300"
                         : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900"
@@ -624,15 +665,18 @@ export default function App() {
           </div>
 
           {(appState?.facets.tags.length ?? 0) > 0 && (
-            <div className="hidden lg:block pt-4 px-2">
+            <div className="md:hidden lg:block pt-4 px-2">
               <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500 mb-1.5">Top tags</div>
               <div className="space-y-0.5">
                 {appState!.facets.tags.slice(0, 8).map((t) => (
                   <button
                     key={t.name}
                     type="button"
-                    onClick={() => setQuery((p) => ({ ...p, tag: p.tag === t.name ? "" : t.name }))}
-                    className={`w-full flex items-center justify-between rounded px-2 py-1 text-xs transition-colors ${
+                    onClick={() => {
+                      setQuery((p) => ({ ...p, tag: p.tag === t.name ? "" : t.name }));
+                      setMobileNavOpen(false);
+                    }}
+                    className={`w-full min-h-[40px] lg:min-h-0 flex items-center justify-between rounded px-2 py-1 text-xs transition-colors ${
                       query.tag === t.name
                         ? "bg-amber-500/15 text-amber-300"
                         : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900"
@@ -648,7 +692,7 @@ export default function App() {
         </nav>
 
         <div className="p-2 lg:p-3 border-t border-zinc-800/80 space-y-2">
-          <div className="hidden lg:block space-y-1">
+          <div className="md:hidden lg:block space-y-1">
             {(appState?.roots ?? []).map((r) => (
               <div key={r.id} className="flex items-center justify-between text-xs text-zinc-400">
                 <span className="flex items-center gap-1.5 truncate">
@@ -673,20 +717,21 @@ export default function App() {
               onClick={() => void handleScan()}
               disabled={appState?.scanning}
               aria-label="Rescan libraries"
-              className="flex-1 flex items-center justify-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+              className="flex-1 min-h-[44px] md:min-h-0 flex items-center justify-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${appState?.scanning ? "animate-spin text-amber-400" : ""}`} />
-              <span className="hidden lg:inline">{appState?.scanning ? "Scanning..." : "Rescan"}</span>
+              <span className="md:hidden lg:inline">{appState?.scanning ? "Scanning..." : "Rescan"}</span>
             </button>
             <button
               type="button"
               onClick={() => {
                 setRestoreStatus(null);
+                setMobileNavOpen(false);
                 backupDialogRef.current?.showModal();
               }}
               aria-label="Backup and library tools"
               title="Backup & integrity"
-              className="hidden lg:flex items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 p-2 text-zinc-300 hover:bg-zinc-800"
+              className="md:hidden lg:flex min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 p-2 text-zinc-300 hover:bg-zinc-800"
             >
               <Database className="w-3.5 h-3.5" />
             </button>
@@ -694,10 +739,13 @@ export default function App() {
           {(appState?.counts.failed_previews ?? 0) > 0 && (
             <button
               type="button"
-              onClick={() => void handleScan(true)}
+              onClick={() => {
+                setMobileNavOpen(false);
+                void handleScan(true);
+              }}
               disabled={appState?.scanning}
               aria-label="Retry failed previews"
-              className="hidden lg:flex w-full items-center justify-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+              className="md:hidden lg:flex w-full min-h-[44px] lg:min-h-0 flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
             >
               <RefreshCw className="w-3 h-3" />
               Retry {appState!.counts.failed_previews} failed previews
@@ -707,18 +755,18 @@ export default function App() {
       </aside>
 
       {/* Main workspace column */}
-      <div className="flex-1 flex flex-col min-w-0">
-        {/* Top toolbar */}
-        <header className="shrink-0 border-b border-zinc-800 bg-zinc-950/95 px-3 md:px-4 py-2.5 space-y-2">
-          <div className="flex items-center gap-2">
-            <div className="flex md:hidden items-center gap-2 shrink-0">
-              <img src="/icon.svg" alt="" className="w-6 h-6" />
-              {hasFixtureRoot && (
-                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                  Fixture
-                </span>
-              )}
-            </div>
+      <div className="flex-1 flex flex-col min-w-0 overflow-x-hidden">
+        {/* Sticky top toolbar with safe-area padding */}
+        <header className="sticky top-0 z-20 shrink-0 border-b border-zinc-800 bg-zinc-950/95 backdrop-blur pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] md:px-4 md:pt-2.5 space-y-2">
+          <div className="flex items-center gap-1.5 md:gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open menu"
+              className="md:hidden shrink-0 flex items-center justify-center w-11 h-11 rounded-lg bg-zinc-900 border border-zinc-800 text-zinc-200"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
 
             <div className="relative flex-1 min-w-0">
               <Search className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -736,7 +784,7 @@ export default function App() {
                 }}
                 placeholder="Search..."
                 aria-label="Search assets"
-                className="w-full rounded-lg bg-zinc-900 border border-zinc-800 pl-9 pr-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-500"
+                className="w-full h-11 md:h-9 rounded-lg bg-zinc-900 border border-zinc-800 pl-9 pr-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-500"
               />
             </div>
 
@@ -757,7 +805,7 @@ export default function App() {
               }}
               aria-pressed={selectMode}
               title="Toggle multi-select"
-              className={`shrink-0 flex items-center gap-1.5 rounded-lg border px-2.5 h-10 md:h-9 text-xs font-medium ${
+              className={`shrink-0 flex items-center justify-center gap-1.5 rounded-lg border min-w-[44px] h-11 px-2.5 md:min-w-0 md:h-9 text-xs font-medium ${
                 selectMode
                   ? "border-amber-500 bg-amber-500/15 text-amber-300"
                   : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
@@ -906,7 +954,7 @@ export default function App() {
         )}
 
         {/* Main scrollable workspace */}
-        <main className="flex-1 overflow-y-auto p-3 md:p-4 pb-24 md:pb-16">
+        <main className="flex-1 overflow-y-auto p-3 md:p-4 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-16">
           {(query.view === "projects" || query.view === "packs") && !query.group_id ? (
             <GroupsDirectory
               type={query.view === "projects" ? "project" : "pack"}
@@ -930,7 +978,7 @@ export default function App() {
 
               {loading && items.length === 0 ? (
                 <div
-                  className="grid grid-cols-2 md:[grid-template-columns:repeat(auto-fill,minmax(var(--thumb),1fr))] gap-2.5 md:gap-3"
+                  className="grid grid-cols-2 md:grid-cols-3 lg:[grid-template-columns:repeat(auto-fill,minmax(var(--thumb),1fr))] gap-2.5 md:gap-3"
                   style={{ ["--thumb" as string]: `${Math.max(140, thumbSize)}px` }}
                 >
                   {Array.from({ length: 12 }).map((_, i) => (
@@ -970,7 +1018,7 @@ export default function App() {
                 </div>
               ) : viewLayout === "grid" ? (
                 <div
-                  className="grid grid-cols-2 md:[grid-template-columns:repeat(auto-fill,minmax(var(--thumb),1fr))] gap-2.5 md:gap-3"
+                  className="grid grid-cols-2 md:grid-cols-3 lg:[grid-template-columns:repeat(auto-fill,minmax(var(--thumb),1fr))] gap-2.5 md:gap-3"
                   style={{ ["--thumb" as string]: `${Math.max(140, thumbSize)}px` }}
                 >
                   {items.map((item) => {
@@ -1115,6 +1163,10 @@ export default function App() {
             item={activeItem}
             allTags={allTagNames}
             allGroups={appState?.groups ?? []}
+            hasPrev={activeIndex > 0}
+            hasNext={activeIndex >= 0 && activeIndex < items.length - 1}
+            onPrev={goPrev}
+            onNext={goNext}
             onClose={() => {
               setInspectorOpen(false);
               setSelectedIds([]);
@@ -1129,14 +1181,18 @@ export default function App() {
         </div>
       )}
 
-      {/* Tablet & mobile overlay inspector (<1024px) */}
+      {/* Full-screen phone (<768px) & tablet overlay inspector (<1024px) */}
       {inspectorOpen && activeItem && (
         <div className="lg:hidden fixed inset-0 z-40 flex justify-end bg-black/60">
-          <div className="w-full sm:w-96 h-full">
+          <div className="w-full md:w-[440px] h-full">
             <Inspector
               item={activeItem}
               allTags={allTagNames}
               allGroups={appState?.groups ?? []}
+              hasPrev={activeIndex > 0}
+              hasNext={activeIndex >= 0 && activeIndex < items.length - 1}
+              onPrev={goPrev}
+              onNext={goNext}
               onClose={() => {
                 setInspectorOpen(false);
                 setSelectedIds([]);
@@ -1157,7 +1213,7 @@ export default function App() {
 
       {/* Bulk action bar when >1 selected (or in select mode with >=1 selected) */}
       {selectedIds.length > (selectMode ? 0 : 1) && (
-        <div className="fixed bottom-16 md:bottom-4 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900/95 backdrop-blur px-3 py-2 shadow-2xl max-w-[95vw]">
+        <div className="fixed bottom-[calc(3.75rem+env(safe-area-inset-bottom))] md:bottom-4 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900/95 backdrop-blur px-3 py-2 shadow-2xl max-w-[95vw]">
           <span className="text-xs font-medium text-zinc-200 px-1 tabular-nums">{selectedIds.length} selected</span>
 
           <select
@@ -1245,7 +1301,7 @@ export default function App() {
               setSelectMode(false);
             }}
             aria-label="Clear selection"
-            className="p-1 text-zinc-400 hover:text-zinc-100"
+            className="flex items-center justify-center min-w-[36px] min-h-[36px] p-1 text-zinc-400 hover:text-zinc-100"
           >
             <X className="w-4 h-4" />
           </button>
@@ -1255,7 +1311,7 @@ export default function App() {
       {/* Mobile bottom tab bar (<768px) */}
       <nav
         aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-20 flex items-center justify-around border-t border-zinc-800 bg-zinc-950/95 backdrop-blur pb-[env(safe-area-inset-bottom)]"
+        className="md:hidden fixed bottom-0 inset-x-0 z-20 flex items-center justify-around border-t border-zinc-800 bg-zinc-950/95 backdrop-blur pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]"
       >
         {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
           const active = query.view === id && !query.group_id;

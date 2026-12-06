@@ -614,6 +614,42 @@ def test_high_res_tiff_16bit_truncated_jpg_and_retry_failed(tmp_path: Path) -> N
         assert res.status_code == 202
 
 
+def test_pwa_manifest_and_icons(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    cfg = _write_cfg(tmp_path, lib)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        res = client.get("/manifest.webmanifest")
+        assert res.status_code == 200
+        assert res.headers["content-type"].startswith("application/manifest+json")
+        manifest = res.json()
+        assert manifest["name"] == "Stash"
+        assert manifest["short_name"] == "Stash"
+        assert manifest["display"] == "standalone"
+        assert manifest["start_url"] == "/"
+        assert manifest["scope"] == "/"
+        sizes_purposes = {(ic["sizes"], ic.get("purpose")) for ic in manifest["icons"]}
+        assert ("192x192", "any") in sizes_purposes
+        assert ("512x512", "any") in sizes_purposes
+        assert ("512x512", "maskable") in sizes_purposes
+
+        for icon_path in ("/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/icon-512-maskable.png"):
+            ires = client.get(icon_path)
+            assert ires.status_code == 200
+            assert ires.headers["content-type"] == "image/png"
+
+        index_res = client.get("/")
+        assert index_res.status_code == 200
+        html = index_res.text
+        assert 'crossorigin="use-credentials"' in html
+        assert 'apple-mobile-web-app-capable" content="yes"' in html
+        assert 'apple-mobile-web-app-status-bar-style" content="black-translucent"' in html
+        assert 'viewport-fit=cover' in html
+        assert 'apple-touch-icon.png' in html
+
+
+
 
 
 
