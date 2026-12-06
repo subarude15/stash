@@ -191,6 +191,7 @@ The audit decides preview priorities, rule-based classification keywords, pack p
 - D9 (approved) Remote access through the existing Cloudflare Tunnel plus Access (Google, owner only). No auth system of Stash's own.
 - D10 (`pypdfium2>=4.30`, Phase 2c) Added for safe, Ghostscript-free page-1 rasterization of `.pdf` and PDF-compatible `.ai`/`.ait` files (~1,212 files in the NAS audit), bounded inside `RLIMIT_AS` (768 MB) preview workers; legacy PostScript `.ai` falls back to `none`.
 - D11 (Phase 3) `compose.yaml` binds `${STASH_BIND:-127.0.0.1}:8000:8000` by default (localhost-only for same-host `cloudflared`) with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, and `mem_limit: 2g`. Auth remains solely at Cloudflare Access (no duplicate in-app JWT verification); set `STASH_BIND=0.0.0.0` only if offline LAN access is explicitly desired.
+- D12 (`python-multipart>=0.0.12`, Guarded Write Root / Upload & Organize) FastAPI requires `python-multipart` to stream `multipart/form-data` uploads and Shortcut form fields without writing a custom multipart parser. Writes are **opt-in and off by default** (`[write].enabled = false`, `[write].root = "/library-write"`); `/library` stays `:ro` for scanning. All file mutations route solely through `app/writer.py` (strict containment, exclude enforcement, no overwrite with `" (2)"` auto-suffixing, atomic temp promotion, never delete, and `file_ops` audit log with `move` undo when the original path is free). Schema migrated v5 → v6 (`file_ops` table).
 
 ## 13. Risks / experiments
 
