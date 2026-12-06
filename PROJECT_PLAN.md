@@ -204,3 +204,13 @@ The audit decides preview priorities, rule-based classification keywords, pack p
 ## 14. Backlog (deferred, do not scaffold)
 
 Native Windows/iOS clients, File Provider, font management, brush rendering, print-production management, version control, visual similarity/embeddings/vector DB, conversational search, physical reorganization (Organize mode), moodboard canvas, browser extensions, multi-user permissions, billing/SaaS, Hermes MCP, text-only idea notes, video previews, service-worker offline cache.
+
+## Multi-Select, Recoverable Trash & Junk Finder (Schema v7)
+
+- **Schema v7** (`app/db.py`): adds `trash_items` table storing full item + metadata snapshots (`tags`, `groups`, `favorite`, `notes`, `preview`), expands `file_ops.op` (`upload`, `move`, `trash`, `restore`, `purge`) with `batch_id`, and enables undo for `trash` operations alongside `move`.
+- **Guarded write & purge (`app/writer.py`)**: adds `trash_file`, `restore_trashed_file` (with auto-suffix `" (2)"` collision handling), and `purge_trashed_file` (strictly enforces containment inside `realpath(write_root / trash_dir)`, rejects `..` and symlinks; this is the **only** real `unlink` path for library assets in the codebase).
+- **Config additions (`stash.toml`)**:
+  - `[write] trash_dir = "_Stash_Trash"` (default, automatically appended to scanner `exclude` patterns)
+  - `[write] trash_retention_days = 0` (default `0` = never auto-purge; `> 0` schedules daily retention purge)
+  - `[junk] patterns = ["telegram", "all4designer", "IMPORTANT[", "WARNING [", "License["]`
+- **UI**: phone-first (`375px`) multi-select bar with long-press entry, `"N selected"` header (`Select all` with >200 cap warning, `Clear`, `Done`), bulk Tag/Group/Move/Favorite/Delete, single-item Trash in Inspector, delete confirm sheet + 10s Undo toast, Settings `Trash` & `Activity` tabs (confirm `"EMPTY"` to purge), and `Inbox → Cleanup` Junk Finder.

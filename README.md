@@ -106,3 +106,9 @@ python3 scripts/nas_audit.py /volume1/<share> --examples > audit.md
 ```
 
 Review `audit.md` before sharing it, because folder names and sample paths may be private. Audit files are git-ignored.
+
+### Phone multi-select, recoverable Trash & Junk Finder
+
+- **Multi-select mode**: tap the **Select** button in the top bar or long-press any card on mobile to select multiple assets (`Select all`, `Clear`, `Done`), bulk **Tag**, **Group**, **Move**, **Favorite**, or **Delete** from the bottom bar.
+- **Recoverable Trash (`[write]`)**: deleting items or folders moves them into `[write].trash_dir` (default `_Stash_Trash`, automatically excluded from scans) under dated batch folders while keeping all catalog metadata intact. A 10-second **Undo** toast appears immediately after trashing, and the **Trash** tab in Settings lets you restore batches/items or permanently **Empty** trash after typing `EMPTY` (`trash_retention_days = 0` disables auto-purge; values `> 0` purge older trashed batches automatically).
+- **Junk Finder (`Inbox → Cleanup`)**: surfaces likely promo/license files matching `[junk].patterns`, zero-byte files, recurring `.url`/`.txt` readme/license files across packs, and identical name+size files repeated across 3+ folders. Nothing is ever auto-trashed; you review and confirm `Trash all in group`, `Pick some`, or `Not junk`.

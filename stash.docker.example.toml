@@ -37,4 +37,9 @@ is_fixture = false
 # enabled = false
 # root = "/library-write"
 # max_upload_mb = 2048
+# trash_dir = "_Stash_Trash"
+# trash_retention_days = 0
 # loose_folders = ["", "00_Active"]
+
+# [junk]
+# patterns = ["telegram", "all4designer", "IMPORTANT[", "WARNING [", "License["]
