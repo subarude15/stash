@@ -116,6 +116,8 @@ export interface AppState {
   write_enabled: boolean;
   loose_folders: string[];
   max_upload_mb: number;
+  trash_dir: string;
+  trash_retention_days: number;
   roots: RootInfo[];
   counts: {
     total: number;
@@ -126,6 +128,7 @@ export interface AppState {
     inaccessible: number;
     failed_previews: number;
     duplicates: number;
+    trash: number;
   };
   facets: {
     kinds: string[];
@@ -217,7 +220,12 @@ export function setItemFavorite(itemId: string, favorite: boolean): Promise<Item
   return req(`/api/items/${itemId}/favorite`, { method: favorite ? "PUT" : "DELETE" });
 }
 
-export function patchItems(payload: PatchPayload): Promise<{ items: Item[] }> {
+export interface BatchFailure {
+  id: string;
+  error: string;
+}
+
+export function patchItems(payload: PatchPayload): Promise<{ items: Item[]; failed?: BatchFailure[] }> {
   return req("/api/items", {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
@@ -248,7 +256,11 @@ export function deleteGroup(groupId: string): Promise<{ status: string }> {
   return req(`/api/groups/${groupId}`, { method: "DELETE" });
 }
 
-export function addGroupItems(groupId: string, itemIds: string[], role = ""): Promise<GroupInfo> {
+export function addGroupItems(
+  groupId: string,
+  itemIds: string[],
+  role = ""
+): Promise<GroupInfo & { failed?: BatchFailure[] }> {
   return req(`/api/groups/${groupId}/items`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -408,15 +420,60 @@ export interface OrganizeSuggestion {
 
 export interface FileOp {
   id: string;
-  op: "upload" | "move" | "undo";
+  op: "upload" | "move" | "undo" | "trash" | "restore" | "purge";
   src: string;
   dst: string;
   item_id: string | null;
   item_title?: string | null;
   item_ext?: string | null;
   item_availability?: string | null;
+  batch_id?: string;
   ts: number;
   undone: boolean;
+}
+
+export interface TrashItem {
+  id: string;
+  batch_id: string;
+  op_id: string;
+  item_id: string;
+  root_id: number;
+  orig_rel_path: string;
+  trash_rel_path: string;
+  title: string;
+  ext: string;
+  size: number;
+  trashed_at: number;
+  state: "trashed" | "restored" | "purged";
+  preview: "pending" | "ok" | "none" | "failed";
+  tags: string[];
+  favorite: boolean;
+}
+
+export interface TrashBatch {
+  batch_id: string;
+  trashed_at: number;
+  total_size: number;
+  items: TrashItem[];
+}
+
+export interface TrashResponse {
+  items: TrashItem[];
+  batches: TrashBatch[];
+  total_count: number;
+  total_size: number;
+  trash_dir: string;
+  trash_retention_days: number;
+}
+
+export interface JunkGroup {
+  key: string;
+  label: string;
+  reason: string;
+  count: number;
+  total_size: number;
+  item_ids: string[];
+  items: Item[];
 }
 
 export function fetchFolders(): Promise<{ write_enabled: boolean; folders: FolderInfo[] }> {
@@ -483,11 +540,70 @@ export function moveItems(
   itemIds: string[],
   folder: string,
   newSubfolder = ""
-): Promise<{ items: Item[]; ops: FileOp[] }> {
+): Promise<{ items: Item[]; ops: FileOp[]; failed?: BatchFailure[] }> {
   return req("/api/items/move", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ item_ids: itemIds, folder, new_subfolder: newSubfolder }),
+  });
+}
+
+export function trashItems(payload: {
+  item_ids?: string[];
+  folder?: string;
+}): Promise<{
+  batch_id: string;
+  batch_slug: string;
+  trashed: TrashItem[];
+  failed: BatchFailure[];
+  ops: FileOp[];
+  total_bytes: number;
+}> {
+  return req("/api/trash", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchTrash(): Promise<TrashResponse> {
+  return req("/api/trash");
+}
+
+export function restoreTrash(payload: {
+  trash_ids?: string[];
+  op_ids?: string[];
+  batch_id?: string;
+}): Promise<{ restored: Item[]; items: Item[]; ops: FileOp[]; failed: BatchFailure[] }> {
+  return req("/api/trash/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function emptyTrash(payload: {
+  confirm: string;
+  trash_ids?: string[];
+  batch_id?: string;
+  all?: boolean;
+}): Promise<{ purged: string[]; ops: FileOp[]; failed: BatchFailure[] }> {
+  return req("/api/trash/empty", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchJunkCandidates(): Promise<{ groups: JunkGroup[]; dismissed_count: number }> {
+  return req("/api/junk/candidates");
+}
+
+export function dismissJunkGroup(key: string | null, reset = false): Promise<{ dismissed_count: number }> {
+  return req("/api/junk/dismiss", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ key, reset }),
   });
 }
 

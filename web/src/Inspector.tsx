@@ -13,6 +13,7 @@ import {
   Heart,
   Layers,
   Paintbrush,
+  Trash2,
   Type,
   X,
 } from "lucide-react";
@@ -50,6 +51,7 @@ interface Props {
   onOpenGroup: (groupId: string) => void;
   onReconcile: (itemId: string, targetId: string | null) => Promise<void>;
   onForget: (ids: string[]) => Promise<void>;
+  onTrash?: (item: Item) => void;
 }
 
 export function KindGlyph({ item, className = "w-8 h-8" }: { item: Item; className?: string }) {
@@ -78,6 +80,7 @@ export function Inspector({
   onOpenGroup,
   onReconcile,
   onForget,
+  onTrash,
 }: Props) {
   const [title, setTitle] = useState(item.title);
   const [notes, setNotes] = useState(item.notes);
@@ -678,6 +681,16 @@ export function Inspector({
               </button>
             </div>
           </div>
+          {writeEnabled && item.availability === "present" && onTrash && (
+            <button
+              type="button"
+              onClick={() => onTrash(item)}
+              className="mt-2 flex items-center justify-center gap-2 w-full min-h-[44px] rounded-md border border-red-500/40 bg-red-500/15 text-red-200 font-medium py-2.5 text-xs hover:bg-red-500/25 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5 text-red-400" />
+              Delete (Move to Trash)
+            </button>
+          )}
           {writeEnabled && item.availability === "present" && onMove && (
             <button
               type="button"

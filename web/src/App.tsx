@@ -68,6 +68,28 @@ import { GroupBanner, GroupsDirectory } from "./GroupsView.tsx";
 import { Inspector, KindGlyph } from "./Inspector.tsx";
 import { MoveDialog } from "./MoveDialog.tsx";
 import { OrganizeQueue } from "./OrganizeQueue.tsx";
+import { FolderPlus, Sparkles, Tag, Trash2 } from "lucide-react";
+import { CleanupView } from "./CleanupView.tsx";
+import { TrashPanel } from "./TrashPanel.tsx";
+import {
+  dismissJunkGroup,
+  emptyTrash,
+  fetchJunkCandidates,
+  fetchTrash,
+  restoreTrash,
+  trashItems,
+  type JunkGroup,
+  type TrashResponse,
+} from "./api.ts";
+import {
+  enterSelectModeWithItem,
+  makeTrashUndoToast,
+  resolveNextSelectionAfterDelete,
+  selectAllVisible,
+  summarizeTrashTargets,
+  toggleSelectedId,
+  type TrashUndoToast,
+} from "./selectionHelpers.ts";
 import { UploadView } from "./UploadView.tsx";
 import { mergeUpdatedItems, resolveInspectorNav, type InspectorPin } from "./inspectorSession.ts";
 
@@ -143,7 +165,6 @@ export default function App() {
   const [selectMode, setSelectMode] = useState(false);
   const [viewLayout, setViewLayout] = useState<"grid" | "list">("grid");
   const [thumbSize, setThumbSize] = useState(200);
-  const [bulkTagInput, setBulkTagInput] = useState("");
   const [newCollectionName, setNewCollectionName] = useState("");
   const [showNewCollection, setShowNewCollection] = useState(false);
   const [restoreStatus, setRestoreStatus] = useState<string | null>(null);
@@ -151,7 +172,7 @@ export default function App() {
   const [backingUp, setBackingUp] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  const [inboxTab, setInboxTab] = useState<"triage" | "organize">("triage");
+  const [inboxTab, setInboxTab] = useState<"triage" | "organize" | "cleanup">("triage");
   const [orgSuggestions, setOrgSuggestions] = useState<OrganizeSuggestion[]>([]);
   const [orgLoading, setOrgLoading] = useState(false);
   const [orgSkippedCount, setOrgSkippedCount] = useState(0);
@@ -166,6 +187,33 @@ export default function App() {
   const [fileOps, setFileOps] = useState<FileOp[]>([]);
   const [undoBusyId, setUndoBusyId] = useState<string | null>(null);
   const [activityError, setActivityError] = useState<string | null>(null);
+  const [junkGroups, setJunkGroups] = useState<JunkGroup[]>([]);
+  const [junkDismissed, setJunkDismissed] = useState(0);
+  const [junkLoading, setJunkLoading] = useState(false);
+  const [junkBusyKey, setJunkBusyKey] = useState<string | null>(null);
+  const [pickSubsetGroup, setPickSubsetGroup] = useState<JunkGroup | null>(null);
+  const [pickSubsetIds, setPickSubsetIds] = useState<string[]>([]);
+  const [selectWarning, setSelectWarning] = useState<string | null>(null);
+  const [trashModalTargets, setTrashModalTargets] = useState<{
+    items: Item[];
+    label?: string;
+    advanceInspector?: boolean;
+    onAfterTrash?: () => void;
+  } | null>(null);
+  const [trashBusy, setTrashBusy] = useState(false);
+  const [undoToast, setUndoToast] = useState<TrashUndoToast | null>(null);
+  const [batchTagOpen, setBatchTagOpen] = useState(false);
+  const [batchTagInput, setBatchTagInput] = useState("");
+  const [batchGroupOpen, setBatchGroupOpen] = useState(false);
+  const [batchGroupNewName, setBatchGroupNewName] = useState("");
+  const [batchGroupNewType, setBatchGroupNewType] = useState<"project" | "pack" | "collection">("project");
+  const [settingsTab, setSettingsTab] = useState<"backup" | "trash" | "activity">("backup");
+  const [trashInfo, setTrashInfo] = useState<TrashResponse | null>(null);
+  const [trashLoading, setTrashLoading] = useState(false);
+  const [trashError, setTrashError] = useState<string | null>(null);
+  const [trashPanelBusy, setTrashPanelBusy] = useState(false);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressFiredRef = useRef(false);
 
   const navItems = useMemo(() => {
     if (!appState?.write_enabled) return NAV_ITEMS;
@@ -196,11 +244,45 @@ export default function App() {
     }
   }, []);
 
+  const refreshJunk = useCallback(async () => {
+    setJunkLoading(true);
+    try {
+      const res = await fetchJunkCandidates();
+      setJunkGroups(res.groups);
+      setJunkDismissed(res.dismissed_count);
+    } catch {
+      setJunkGroups([]);
+    } finally {
+      setJunkLoading(false);
+    }
+  }, []);
+
+  const refreshTrash = useCallback(async () => {
+    setTrashLoading(true);
+    setTrashError(null);
+    try {
+      const res = await fetchTrash();
+      setTrashInfo(res);
+    } catch (e) {
+      setTrashError(e instanceof Error ? e.message : "Failed to load Trash");
+    } finally {
+      setTrashLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (query.view === "inbox" && appState?.write_enabled) {
       void refreshOrganize();
+      void refreshJunk();
     }
-  }, [query.view, appState?.write_enabled, refreshOrganize]);
+  }, [query.view, appState?.write_enabled, refreshOrganize, refreshJunk]);
+
+  useEffect(() => {
+    if (!undoToast) return;
+    const ms = Math.max(0, undoToast.expiresAt - Date.now());
+    const id = window.setTimeout(() => setUndoToast(null), ms);
+    return () => window.clearTimeout(id);
+  }, [undoToast]);
 
   const loadData = useCallback(async (q: ItemQuery, quiet = false) => {
     if (!quiet) setLoading(true);
@@ -490,8 +572,12 @@ export default function App() {
           pinInspectedItem(res.item);
         }
         await loadData(query, true);
-        if (query.view === "inbox" && appState?.write_enabled) {
-          void refreshOrganize();
+        if (appState?.write_enabled) {
+          void refreshTrash();
+          if (query.view === "inbox") {
+            void refreshOrganize();
+            void refreshJunk();
+          }
         }
       } catch (e) {
         setActivityError(e instanceof Error ? e.message : "Undo failed");
@@ -499,7 +585,167 @@ export default function App() {
         setUndoBusyId(null);
       }
     },
-    [inspectorOpen, activeItem, pinInspectedItem, loadData, query, appState?.write_enabled, refreshOrganize]
+    [inspectorOpen, activeItem, pinInspectedItem, loadData, query, appState?.write_enabled, refreshOrganize, refreshTrash, refreshJunk]
+  );
+
+  const openSettings = useCallback(
+    (tab: "backup" | "trash" | "activity" = "backup") => {
+      setRestoreStatus(null);
+      setActivityError(null);
+      setTrashError(null);
+      setSettingsTab(tab);
+      setMobileNavOpen(false);
+      backupDialogRef.current?.showModal();
+      void fetchBackups().then(setBackupsInfo).catch(() => {});
+      if (appState?.write_enabled) {
+        void fetchFileOps(40).then((r) => setFileOps(r.ops)).catch(() => {});
+        void refreshTrash();
+      }
+    },
+    [appState?.write_enabled, refreshTrash]
+  );
+
+  const requestTrash = useCallback(
+    (targets: Item[], advanceInspector = false, label?: string, onAfterTrash?: () => void) => {
+      if (targets.length === 0) return;
+      setTrashModalTargets({ items: targets, label, advanceInspector, onAfterTrash });
+    },
+    []
+  );
+
+  const confirmTrash = useCallback(async () => {
+    if (!trashModalTargets) return;
+    const { items: targets, advanceInspector, onAfterTrash } = trashModalTargets;
+    const targetAfter = advanceInspector ? resolveNextSelectionAfterDelete(prevId, nextId) : null;
+    setTrashBusy(true);
+    try {
+      const res = await trashItems({ item_ids: targets.map((t) => t.id) });
+      const trashedSet = new Set(res.trashed.map((t) => t.item_id));
+      if (res.failed.length > 0) {
+        const firstReason = res.failed[0]?.error || "unknown error";
+        setError(
+          `Moved ${res.trashed.length} ${res.trashed.length === 1 ? "item" : "items"} to Trash; ${res.failed.length} failed (${firstReason}).`
+        );
+      }
+      setTrashModalTargets(null);
+      setPickSubsetGroup(null);
+      if (res.trashed.length > 0) {
+        setUndoToast(makeTrashUndoToast(res.batch_id, res.trashed.length));
+        if (advanceInspector && activeItem && trashedSet.has(activeItem.id)) {
+          setPinnedSession(null);
+          if (targetAfter && !trashedSet.has(targetAfter)) {
+            setSelectedIds([targetAfter]);
+            setInspectorOpen(true);
+          } else {
+            setInspectorOpen(false);
+            setSelectedIds([]);
+          }
+        } else {
+          setSelectedIds((prev) => prev.filter((id) => !trashedSet.has(id)));
+        }
+      }
+      onAfterTrash?.();
+      await loadData(query, true);
+      if (appState?.write_enabled && query.view === "inbox") {
+        void refreshJunk();
+        void refreshOrganize();
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to move items to Trash");
+    } finally {
+      setTrashBusy(false);
+    }
+  }, [trashModalTargets, prevId, nextId, activeItem, loadData, query, appState?.write_enabled, refreshJunk, refreshOrganize]);
+
+  const handleUndoTrashToast = useCallback(async () => {
+    if (!undoToast) return;
+    const batchId = undoToast.batchId;
+    setUndoToast(null);
+    try {
+      const res = await restoreTrash({ batch_id: batchId });
+      if (res.failed.length > 0) {
+        setError(`Restored ${res.restored.length} items; ${res.failed.length} failed.`);
+      }
+      await loadData(query, true);
+      if (appState?.write_enabled) {
+        void refreshTrash();
+        if (query.view === "inbox") {
+          void refreshJunk();
+          void refreshOrganize();
+        }
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to undo Trash");
+    }
+  }, [undoToast, loadData, query, appState?.write_enabled, refreshTrash, refreshJunk, refreshOrganize]);
+
+  const handleDismissJunk = useCallback(
+    async (group: JunkGroup) => {
+      setJunkBusyKey(group.key);
+      try {
+        await dismissJunkGroup(group.key);
+        await refreshJunk();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to dismiss group");
+      } finally {
+        setJunkBusyKey(null);
+      }
+    },
+    [refreshJunk]
+  );
+
+  const handleResetDismissedJunk = useCallback(async () => {
+    try {
+      await dismissJunkGroup(null, true);
+      await refreshJunk();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to reset dismissed suggestions");
+    }
+  }, [refreshJunk]);
+
+  const handleRestoreTrash = useCallback(
+    async (payload: { trash_ids?: string[]; batch_id?: string }) => {
+      setTrashPanelBusy(true);
+      setTrashError(null);
+      try {
+        const res = await restoreTrash(payload);
+        if (res.failed.length > 0) {
+          setTrashError(`Restored ${res.restored.length}; ${res.failed.length} failed.`);
+        }
+        await Promise.all([refreshTrash(), loadData(query, true)]);
+        if (appState?.write_enabled) {
+          void fetchFileOps(40).then((r) => setFileOps(r.ops)).catch(() => {});
+          if (query.view === "inbox") void refreshJunk();
+        }
+      } catch (e) {
+        setTrashError(e instanceof Error ? e.message : "Failed to restore from Trash");
+      } finally {
+        setTrashPanelBusy(false);
+      }
+    },
+    [refreshTrash, loadData, query, appState?.write_enabled, refreshJunk]
+  );
+
+  const handleEmptyTrash = useCallback(
+    async (payload: { trash_ids?: string[]; all?: boolean; confirm: string }) => {
+      setTrashPanelBusy(true);
+      setTrashError(null);
+      try {
+        const res = await emptyTrash(payload);
+        if (res.failed.length > 0) {
+          setTrashError(`Purged ${res.purged.length}; ${res.failed.length} failed.`);
+        }
+        await Promise.all([refreshTrash(), loadData(query, true)]);
+        if (appState?.write_enabled) {
+          void fetchFileOps(40).then((r) => setFileOps(r.ops)).catch(() => {});
+        }
+      } catch (e) {
+        setTrashError(e instanceof Error ? e.message : "Failed to empty Trash");
+      } finally {
+        setTrashPanelBusy(false);
+      }
+    },
+    [refreshTrash, loadData, query, appState?.write_enabled]
   );
 
   const handleRemoveGroupItems = useCallback(
@@ -634,8 +880,9 @@ export default function App() {
   }, [items, selectedIds, inspectorOpen, activeItem, prevId, nextId, closeInspector, navigateToItem, handlePatch]);
 
   function selectTile(id: string, toggle: boolean) {
+    setSelectWarning(null);
     if (toggle || selectMode) {
-      setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+      setSelectedIds((prev) => toggleSelectedId(prev, id));
     } else {
       const switchingAway = activeItem !== null && activeItem.id !== id;
       setPinnedSession(null);
@@ -643,6 +890,44 @@ export default function App() {
       setInspectorOpen(true);
       if (switchingAway) flushDirtyRefresh();
     }
+  }
+
+  function startCardLongPress(id: string) {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+    }
+    longPressFiredRef.current = false;
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      longPressFiredRef.current = true;
+      const next = enterSelectModeWithItem(id);
+      setSelectMode(next.selectMode);
+      setSelectedIds(next.selectedIds);
+      setSelectWarning(null);
+      setInspectorOpen(false);
+    }, 450);
+  }
+
+  function cancelCardLongPress() {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  }
+
+  function handleCardClick(id: string, toggle: boolean) {
+    if (longPressFiredRef.current) {
+      longPressFiredRef.current = false;
+      return;
+    }
+    selectTile(id, toggle);
+  }
+
+  function handleBulkFavorite() {
+    if (selectedIds.length === 0) return;
+    const selectedItems = items.filter((it) => selectedIds.includes(it.id));
+    const allFav = selectedItems.length > 0 && selectedItems.every((it) => it.favorite);
+    void handlePatch({ ids: selectedIds, favorite: !allFav });
   }
 
   function clearFilters() {
@@ -1043,21 +1328,15 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => {
-                setRestoreStatus(null);
-                setActivityError(null);
-                setMobileNavOpen(false);
-                backupDialogRef.current?.showModal();
-                void fetchBackups().then(setBackupsInfo).catch(() => {});
-                if (appState?.write_enabled) {
-                  void fetchFileOps(40).then((r) => setFileOps(r.ops)).catch(() => {});
-                }
-              }}
+              onClick={() => openSettings("backup")}
               aria-label="Backup and library tools"
-              title="Backup, activity & integrity"
-              className="md:hidden lg:flex min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 p-2 text-zinc-300 hover:bg-zinc-800"
+              title="Settings, Trash, activity & backup"
+              className="md:hidden lg:flex relative min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 p-2 text-zinc-300 hover:bg-zinc-800"
             >
               <Database className="w-3.5 h-3.5" />
+              {appState?.write_enabled && (appState?.counts.trash ?? 0) > 0 && (
+                <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-amber-400" aria-hidden="true" />
+              )}
             </button>
           </div>
           {(appState?.counts.failed_previews ?? 0) > 0 && (
@@ -1124,6 +1403,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                setSelectWarning(null);
                 setSelectMode((v) => !v);
                 if (selectMode) setSelectedIds([]);
               }}
@@ -1195,6 +1475,55 @@ export default function App() {
               <PanelRight className="w-4 h-4" />
             </button>
           </div>
+
+          {selectMode && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1">
+                <span className="text-xs font-semibold text-amber-200 tabular-nums">
+                  {selectedIds.length} selected
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const res = selectAllVisible(items, total);
+                      setSelectedIds(res.selectedIds);
+                      setSelectWarning(res.warning);
+                    }}
+                    className="min-h-[36px] rounded-md bg-zinc-900 border border-zinc-700 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:bg-zinc-800"
+                  >
+                    Select all
+                  </button>
+                  {selectedIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedIds([]);
+                        setSelectWarning(null);
+                      }}
+                      className="min-h-[36px] rounded-md bg-zinc-900 border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+                    >
+                      Clear
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectMode(false);
+                      setSelectedIds([]);
+                      setSelectWarning(null);
+                    }}
+                    className="min-h-[36px] rounded-md bg-amber-500 px-2.5 py-1 text-xs font-medium text-zinc-950 hover:bg-amber-400"
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+              {selectWarning && (
+                <p className="text-[11px] text-amber-300 px-1">{selectWarning}</p>
+              )}
+            </div>
+          )}
 
           {/* Horizontally scrollable quick filter bar (44px touch targets on phone, compact on desktop) */}
           {query.view !== "upload" && (
@@ -1407,7 +1736,7 @@ export default function App() {
         {/* Main scrollable workspace */}
         <main className="flex-1 overflow-y-auto p-3 md:p-4 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-16">
           {query.view === "inbox" && !query.group_id && appState?.write_enabled && (
-            <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-1 mb-3 gap-1">
+            <div className="inline-flex flex-wrap rounded-lg border border-zinc-800 bg-zinc-900 p-1 mb-3 gap-1 max-w-full">
               <button
                 type="button"
                 onClick={() => setInboxTab("triage")}
@@ -1428,6 +1757,19 @@ export default function App() {
                 }`}
               >
                 Suggest a home ({orgSuggestions.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setInboxTab("cleanup");
+                  void refreshJunk();
+                }}
+                className={`min-h-[40px] md:min-h-8 inline-flex items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors ${
+                  inboxTab === "cleanup" ? "bg-zinc-800 text-amber-300" : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Cleanup ({junkGroups.length})
               </button>
             </div>
           )}
@@ -1450,6 +1792,25 @@ export default function App() {
                 Uploads are disabled. Enable <code className="text-amber-300">[write]</code> in <code className="text-amber-300">stash.toml</code> to save files from the browser.
               </div>
             )
+          ) : query.view === "inbox" && !query.group_id && appState?.write_enabled && inboxTab === "cleanup" ? (
+            <CleanupView
+              groups={junkGroups}
+              loading={junkLoading}
+              dismissedCount={junkDismissed}
+              busyKey={junkBusyKey}
+              onTrashGroup={(group) => requestTrash(group.items, false, group.label, () => void refreshJunk())}
+              onPickSome={(group) => {
+                setPickSubsetGroup(group);
+                setPickSubsetIds(group.items.map((i) => i.id));
+              }}
+              onDismissGroup={(group) => void handleDismissJunk(group)}
+              onResetDismissed={() => void handleResetDismissedJunk()}
+              onInspect={(it) => {
+                setPinnedSession(null);
+                setSelectedIds([it.id]);
+                setInspectorOpen(true);
+              }}
+            />
           ) : query.view === "inbox" && !query.group_id && appState?.write_enabled && inboxTab === "organize" ? (
             <OrganizeQueue
               suggestions={orgSuggestions}
@@ -1546,8 +1907,15 @@ export default function App() {
                       >
                         <button
                           type="button"
-                          onClick={(e) => selectTile(item.id, e.metaKey || e.ctrlKey)}
-                          className="w-full text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                          onClick={(e) => handleCardClick(item.id, e.metaKey || e.ctrlKey)}
+                          onPointerDown={() => startCardLongPress(item.id)}
+                          onPointerMove={cancelCardLongPress}
+                          onPointerUp={cancelCardLongPress}
+                          onPointerCancel={cancelCardLongPress}
+                          onContextMenu={(e) => {
+                            if (selectMode) e.preventDefault();
+                          }}
+                          className="w-full text-left select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                         >
                           <div className="relative aspect-[4/3] bg-zinc-800/55 flex items-center justify-center p-2 overflow-hidden">
                             {imgUrl ? (
@@ -1627,11 +1995,26 @@ export default function App() {
                       <button
                         key={item.id}
                         type="button"
-                        onClick={(e) => selectTile(item.id, e.metaKey || e.ctrlKey)}
-                        className={`w-full flex items-center gap-3 px-3 py-2 text-left transition-colors ${
+                        onClick={(e) => handleCardClick(item.id, e.metaKey || e.ctrlKey)}
+                        onPointerDown={() => startCardLongPress(item.id)}
+                        onPointerMove={cancelCardLongPress}
+                        onPointerUp={cancelCardLongPress}
+                        onPointerCancel={cancelCardLongPress}
+                        className={`w-full flex items-center gap-3 px-3 py-2 text-left select-none transition-colors ${
                           selected ? "bg-amber-500/10" : "bg-zinc-900/40 hover:bg-zinc-900"
                         }`}
                       >
+                        {(selectMode || selected) && (
+                          <span
+                            className={`w-5 h-5 rounded-full flex items-center justify-center border shrink-0 ${
+                              selected
+                                ? "bg-amber-500 border-amber-500 text-zinc-950"
+                                : "bg-zinc-950/70 border-zinc-500 text-transparent"
+                            }`}
+                          >
+                            <Check className="w-3 h-3" strokeWidth={3} />
+                          </span>
+                        )}
                         <div className="w-11 h-9 rounded bg-zinc-800/70 flex items-center justify-center shrink-0 overflow-hidden p-0.5">
                           {imgUrl ? (
                             <img src={imgUrl} alt="" loading="lazy" className="max-w-full max-h-full object-contain" />
@@ -1704,6 +2087,7 @@ export default function App() {
             }}
             onReconcile={handleReconcile}
             onForget={handleForget}
+            onTrash={(it) => requestTrash([it], true)}
           />
         </div>
       )}
@@ -1732,14 +2116,15 @@ export default function App() {
               }}
               onReconcile={handleReconcile}
               onForget={handleForget}
+              onTrash={(it) => requestTrash([it], true)}
             />
           </div>
         </div>
       )}
 
-      {/* Bulk action bar when >1 selected (or in select mode with >=1 selected) */}
+      {/* Desktop bulk action bar when >1 selected (or in select mode with >=1 selected) */}
       {selectedIds.length > (selectMode ? 0 : 1) && (
-        <div className="fixed bottom-[calc(3.75rem+env(safe-area-inset-bottom))] md:bottom-4 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900/95 backdrop-blur px-3 py-2 shadow-2xl max-w-[95vw]">
+        <div className="hidden md:flex fixed bottom-4 left-1/2 -translate-x-1/2 z-30 flex-wrap items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900/95 backdrop-blur px-3 py-2 shadow-2xl max-w-[95vw]">
           <span className="text-xs font-medium text-zinc-200 px-1 tabular-nums">{selectedIds.length} selected</span>
 
           <select
@@ -1760,51 +2145,38 @@ export default function App() {
             ))}
           </select>
 
-          {(appState?.groups.length ?? 0) > 0 && (
-            <select
-              aria-label="Bulk add to group"
-              defaultValue=""
-              onChange={(e) => {
-                if (!e.target.value) return;
-                void handleAddGroupItems(e.target.value, selectedIds);
-                e.target.value = "";
-              }}
-              className="rounded-md bg-zinc-950 border border-zinc-700 px-2 py-1 text-xs text-zinc-200 max-w-36"
-            >
-              <option value="">Add to group...</option>
-              {(appState?.groups ?? []).map((g) => (
-                <option key={g.id} value={g.id}>
-                  [{g.type}] {g.name}
-                </option>
-              ))}
-            </select>
-          )}
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const clean = bulkTagInput.trim().toLowerCase();
-              if (!clean) return;
-              setBulkTagInput("");
-              void handlePatch({ ids: selectedIds, add_tags: [clean] });
+          <button
+            type="button"
+            onClick={() => {
+              setBatchTagInput("");
+              setBatchTagOpen(true);
             }}
-            className="flex items-center gap-1"
+            className="rounded-md bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700 inline-flex items-center gap-1"
           >
-            <input
-              value={bulkTagInput}
-              onChange={(e) => setBulkTagInput(e.target.value)}
-              placeholder="Add tag..."
-              aria-label="Bulk add tag"
-              className="w-24 rounded-md bg-zinc-950 border border-zinc-700 px-2 py-1 text-xs text-zinc-100 placeholder:text-zinc-500"
-            />
-            <button
-              type="submit"
-              aria-label="Apply bulk tag"
-              className="rounded-md bg-zinc-800 px-2 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
-            >
-              +
-            </button>
-          </form>
+            <Tag className="w-3.5 h-3.5 text-amber-400" />
+            Tag…
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setBatchGroupNewName("");
+              setBatchGroupOpen(true);
+            }}
+            className="rounded-md bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700 inline-flex items-center gap-1"
+          >
+            <FolderPlus className="w-3.5 h-3.5 text-amber-400" />
+            Group…
+          </button>
+
+          <button
+            type="button"
+            onClick={handleBulkFavorite}
+            className="rounded-md bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700 inline-flex items-center gap-1"
+          >
+            <Heart className="w-3.5 h-3.5 text-rose-400" />
+            Favorite
+          </button>
 
           <button
             type="button"
@@ -1821,23 +2193,37 @@ export default function App() {
             Defer
           </button>
           {appState?.write_enabled && (
-            <button
-              type="button"
-              onClick={() => {
-                const targets = items.filter((it) => selectedIds.includes(it.id) && it.availability === "present");
-                if (targets.length > 0) void openMoveDialog(targets);
-              }}
-              className="rounded-md bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700 inline-flex items-center gap-1"
-            >
-              <FolderInput className="w-3.5 h-3.5 text-amber-400" />
-              Move…
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  const targets = items.filter((it) => selectedIds.includes(it.id) && it.availability === "present");
+                  if (targets.length > 0) void openMoveDialog(targets);
+                }}
+                className="rounded-md bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700 inline-flex items-center gap-1"
+              >
+                <FolderInput className="w-3.5 h-3.5 text-amber-400" />
+                Move…
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targets = items.filter((it) => selectedIds.includes(it.id) && it.availability === "present");
+                  if (targets.length > 0) requestTrash(targets);
+                }}
+                className="rounded-md border border-red-500/40 bg-red-500/15 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-500/25 inline-flex items-center gap-1"
+              >
+                <Trash2 className="w-3.5 h-3.5 text-red-400" />
+                Delete
+              </button>
+            </>
           )}
           <button
             type="button"
             onClick={() => {
               setSelectedIds([]);
               setSelectMode(false);
+              setSelectWarning(null);
             }}
             aria-label="Clear selection"
             className="flex items-center justify-center min-w-[36px] min-h-[36px] p-1 text-zinc-400 hover:text-zinc-100"
@@ -1847,32 +2233,102 @@ export default function App() {
         </div>
       )}
 
-      {/* Mobile bottom tab bar (<768px) */}
-      <nav
-        aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-20 flex items-center justify-around border-t border-zinc-800 bg-zinc-950/95 backdrop-blur pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]"
-      >
-        {navItems.map(({ id, label, icon: Icon }) => {
-          const active = query.view === id && !query.group_id;
-          return (
+      {/* Mobile bottom bar (<768px): multi-select actions OR main navigation */}
+      {selectMode ? (
+        <div
+          role="toolbar"
+          aria-label="Multi-select actions"
+          className="md:hidden fixed bottom-0 inset-x-0 z-20 flex items-center justify-around border-t border-amber-500/30 bg-zinc-950/95 backdrop-blur pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]"
+        >
+          <button
+            type="button"
+            disabled={selectedIds.length === 0}
+            onClick={() => {
+              setBatchTagInput("");
+              setBatchTagOpen(true);
+            }}
+            className="flex-1 min-w-0 flex flex-col items-center justify-center min-h-[48px] px-1 py-1.5 text-[10px] text-zinc-200 disabled:opacity-40"
+          >
+            <Tag className="w-5 h-5 mb-0.5 shrink-0 text-amber-400" />
+            <span className="truncate max-w-full">Tag</span>
+          </button>
+          <button
+            type="button"
+            disabled={selectedIds.length === 0}
+            onClick={() => {
+              setBatchGroupNewName("");
+              setBatchGroupOpen(true);
+            }}
+            className="flex-1 min-w-0 flex flex-col items-center justify-center min-h-[48px] px-1 py-1.5 text-[10px] text-zinc-200 disabled:opacity-40"
+          >
+            <FolderPlus className="w-5 h-5 mb-0.5 shrink-0 text-amber-400" />
+            <span className="truncate max-w-full">Group</span>
+          </button>
+          {appState?.write_enabled && (
             <button
-              key={id}
               type="button"
+              disabled={selectedIds.length === 0}
               onClick={() => {
-                setSelectedIds([]);
-                setQuery((p) => ({ ...p, view: id, group_id: "" }));
+                const targets = items.filter((it) => selectedIds.includes(it.id) && it.availability === "present");
+                if (targets.length > 0) void openMoveDialog(targets);
               }}
-              aria-current={active ? "page" : undefined}
-              className={`flex-1 min-w-0 flex flex-col items-center justify-center min-h-[48px] px-1 py-1.5 text-[10px] ${
-                active ? "text-amber-400 font-medium" : "text-zinc-400"
-              }`}
+              className="flex-1 min-w-0 flex flex-col items-center justify-center min-h-[48px] px-1 py-1.5 text-[10px] text-zinc-200 disabled:opacity-40"
             >
-              <Icon className="w-5 h-5 mb-0.5 shrink-0" />
-              <span className="truncate max-w-full">{label}</span>
+              <FolderInput className="w-5 h-5 mb-0.5 shrink-0 text-amber-400" />
+              <span className="truncate max-w-full">Move</span>
             </button>
-          );
-        })}
-      </nav>
+          )}
+          <button
+            type="button"
+            disabled={selectedIds.length === 0}
+            onClick={handleBulkFavorite}
+            className="flex-1 min-w-0 flex flex-col items-center justify-center min-h-[48px] px-1 py-1.5 text-[10px] text-zinc-200 disabled:opacity-40"
+          >
+            <Heart className="w-5 h-5 mb-0.5 shrink-0 text-rose-400" />
+            <span className="truncate max-w-full">Favorite</span>
+          </button>
+          {appState?.write_enabled && (
+            <button
+              type="button"
+              disabled={selectedIds.length === 0}
+              onClick={() => {
+                const targets = items.filter((it) => selectedIds.includes(it.id) && it.availability === "present");
+                if (targets.length > 0) requestTrash(targets);
+              }}
+              className="flex-1 min-w-0 flex flex-col items-center justify-center min-h-[48px] px-1 py-1.5 text-[10px] text-red-300 disabled:opacity-40"
+            >
+              <Trash2 className="w-5 h-5 mb-0.5 shrink-0 text-red-400" />
+              <span className="truncate max-w-full">Delete</span>
+            </button>
+          )}
+        </div>
+      ) : (
+        <nav
+          aria-label="Mobile navigation"
+          className="md:hidden fixed bottom-0 inset-x-0 z-20 flex items-center justify-around border-t border-zinc-800 bg-zinc-950/95 backdrop-blur pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]"
+        >
+          {navItems.map(({ id, label, icon: Icon }) => {
+            const active = query.view === id && !query.group_id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  setSelectedIds([]);
+                  setQuery((p) => ({ ...p, view: id, group_id: "" }));
+                }}
+                aria-current={active ? "page" : undefined}
+                className={`flex-1 min-w-0 flex flex-col items-center justify-center min-h-[48px] px-1 py-1.5 text-[10px] ${
+                  active ? "text-amber-400 font-medium" : "text-zinc-400"
+                }`}
+              >
+                <Icon className="w-5 h-5 mb-0.5 shrink-0" />
+                <span className="truncate max-w-full">{label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      )}
 
       {/* Native <dialog> filter sheet for mobile */}
       <dialog
@@ -1964,226 +2420,298 @@ export default function App() {
         </div>
       </dialog>
 
-      {/* Native <dialog> Backup, restore & integrity tools */}
+      {/* Native <dialog> Settings: Backup, Trash & Activity */}
       <dialog
         ref={backupDialogRef}
-        className="m-auto w-[92vw] max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-4 text-zinc-100"
+        className="m-auto w-[92vw] max-w-lg rounded-xl border border-zinc-800 bg-zinc-950 p-4 text-zinc-100"
       >
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-sm font-medium">Backup &amp; library integrity</h2>
+        <div className="flex items-center justify-between gap-2 mb-3">
+          <h2 className="text-sm font-medium">Settings &amp; library tools</h2>
           <button
             type="button"
             onClick={() => backupDialogRef.current?.close()}
-            aria-label="Close backup dialog"
+            aria-label="Close settings dialog"
             className="p-1.5 text-zinc-400 hover:text-zinc-100"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
-        <div className="space-y-4 text-xs">
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-lg bg-zinc-900 border border-zinc-800 p-2.5 text-center">
-            <div>
-              <div className="text-zinc-400">Duplicates</div>
-              <div className="font-semibold text-zinc-100 tabular-nums">{appState?.counts.duplicates ?? 0}</div>
-            </div>
-            <div>
-              <div className="text-zinc-400">Missing</div>
-              <div className="font-semibold text-zinc-100 tabular-nums">{appState?.counts.missing ?? 0}</div>
-            </div>
-            <div>
-              <div className="text-zinc-400">Inaccessible</div>
-              <div className="font-semibold text-zinc-100 tabular-nums">{appState?.counts.inaccessible ?? 0}</div>
-            </div>
-            <div>
-              <div className="text-zinc-400">Failed previews</div>
-              <div className="font-semibold text-zinc-100 tabular-nums">{appState?.counts.failed_previews ?? 0}</div>
-            </div>
-          </div>
 
-          {appState?.last_scheduled_scan_finished && (
-            <p className="text-[11px] text-zinc-400">
-              {(() => {
-                const t = new Date(appState.last_scheduled_scan_finished * 1000).toLocaleString([], {
-                  month: "short",
-                  day: "numeric",
-                  hour: "2-digit",
-                  minute: "2-digit",
-                });
-                const c = appState.last_scheduled_scan_counts;
-                if (appState.last_scheduled_scan_status === "skipped") {
-                  return `Last auto-scan: ${t}, skipped (scan running)`;
-                }
-                return `Last auto-scan: ${t}, ${c?.added ?? 0} new, ${c?.changed ?? 0} changed, ${c?.removed ?? 0} removed`;
-              })()}
-            </p>
-          )}
-
-          {(appState?.counts.failed_previews ?? 0) > 0 && (
+        {appState?.write_enabled && (
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 p-1 mb-3 text-xs">
+            <button
+              type="button"
+              onClick={() => setSettingsTab("backup")}
+              className={`min-h-[36px] rounded-md px-2.5 py-1 font-medium transition-colors ${
+                settingsTab === "backup" ? "bg-zinc-800 text-amber-300" : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              Backup &amp; status
+            </button>
             <button
               type="button"
               onClick={() => {
-                void handleScan(true);
-                backupDialogRef.current?.close();
+                setSettingsTab("trash");
+                void refreshTrash();
               }}
-              disabled={appState?.scanning}
-              className="w-full min-h-[44px] rounded-lg border border-amber-500/30 bg-amber-500/15 py-2 font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+              className={`min-h-[36px] inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors ${
+                settingsTab === "trash" ? "bg-zinc-800 text-amber-300" : "text-zinc-400 hover:text-zinc-200"
+              }`}
             >
-              Retry {appState!.counts.failed_previews} failed previews
+              <Trash2 className="w-3.5 h-3.5" />
+              Trash ({appState.counts.trash ?? 0})
             </button>
-          )}
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsTab("activity");
+                void fetchFileOps(40).then((r) => setFileOps(r.ops)).catch(() => {});
+              }}
+              className={`min-h-[36px] rounded-md px-2.5 py-1 font-medium transition-colors ${
+                settingsTab === "activity" ? "bg-zinc-800 text-amber-300" : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              Activity
+            </button>
+          </div>
+        )}
 
-          <div className="border-t border-zinc-800 pt-3 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-zinc-200">Nightly database backups</span>
+        {(!appState?.write_enabled || settingsTab === "backup") && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-lg bg-zinc-900 border border-zinc-800 p-2.5 text-center">
+              <div>
+                <div className="text-zinc-400">Duplicates</div>
+                <div className="font-semibold text-zinc-100 tabular-nums">{appState?.counts.duplicates ?? 0}</div>
+              </div>
+              <div>
+                <div className="text-zinc-400">Missing</div>
+                <div className="font-semibold text-zinc-100 tabular-nums">{appState?.counts.missing ?? 0}</div>
+              </div>
+              <div>
+                <div className="text-zinc-400">Inaccessible</div>
+                <div className="font-semibold text-zinc-100 tabular-nums">{appState?.counts.inaccessible ?? 0}</div>
+              </div>
+              <div>
+                <div className="text-zinc-400">Failed previews</div>
+                <div className="font-semibold text-zinc-100 tabular-nums">{appState?.counts.failed_previews ?? 0}</div>
+              </div>
+            </div>
+
+            {appState?.write_enabled && (
               <button
                 type="button"
-                disabled={backingUp}
                 onClick={() => {
-                  setBackingUp(true);
-                  setRestoreStatus(null);
-                  void createBackup()
-                    .then((res) => {
-                      setBackupsInfo(res);
-                      setRestoreStatus(`Backup created: ${res.backup.name}`);
-                    })
-                    .catch((err) => {
-                      setRestoreStatus(err instanceof Error ? err.message : "Backup failed");
-                    })
-                    .finally(() => setBackingUp(false));
+                  backupDialogRef.current?.close();
+                  setInboxTab("cleanup");
+                  setQuery((p) => ({ ...p, view: "inbox", group_id: "" }));
+                  void refreshJunk();
                 }}
-                className="min-h-[36px] rounded-md bg-amber-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                className="w-full min-h-[44px] flex items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 py-2 font-medium text-amber-300 hover:bg-zinc-800"
               >
-                {backingUp ? "Backing up..." : "Back up now"}
+                <Sparkles className="w-4 h-4" />
+                Open Junk Finder (Cleanup)
               </button>
-            </div>
-            {backupsInfo?.last_backup?.status === "failed" && (
-              <p className="text-[11px] text-red-400">
-                Last backup failed: {backupsInfo.last_backup.error || "integrity check failed"}
-              </p>
             )}
-            {backupsInfo && backupsInfo.backups.length > 0 ? (
-              <div className="max-h-36 overflow-y-auto rounded-lg bg-zinc-900 border border-zinc-800 divide-y divide-zinc-800/80">
-                {backupsInfo.backups.map((b) => (
-                  <div key={b.name} className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]">
-                    <div className="min-w-0">
-                      <div className="truncate font-mono text-zinc-200">
-                        {new Date(b.created * 1000).toLocaleString([], {
-                          month: "short",
-                          day: "numeric",
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}
-                      </div>
-                      <div className="truncate text-[10px] text-zinc-500">{b.name}</div>
-                    </div>
-                    <div className="shrink-0 flex items-center gap-2">
-                      <span className="text-zinc-400 tabular-nums">{formatBytes(b.size)}</span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                          b.integrity_ok ? "bg-emerald-500/15 text-emerald-300" : "bg-red-500/15 text-red-300"
-                        }`}
-                      >
-                        {b.integrity_ok ? "Integrity OK" : "Unverified"}
-                      </span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <p className="text-[11px] text-zinc-500">
-                {backupsInfo
-                  ? `No saved backups yet (runs nightly at ${backupsInfo.backup_time}, keeps ${backupsInfo.backup_keep}).`
-                  : "Loading backups..."}
-              </p>
-            )}
-          </div>
 
-          {appState?.write_enabled && (
+            {appState?.last_scheduled_scan_finished && (
+              <p className="text-[11px] text-zinc-400">
+                {(() => {
+                  const t = new Date(appState.last_scheduled_scan_finished * 1000).toLocaleString([], {
+                    month: "short",
+                    day: "numeric",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  });
+                  const c = appState.last_scheduled_scan_counts;
+                  if (appState.last_scheduled_scan_status === "skipped") {
+                    return `Last auto-scan: ${t}, skipped (scan running)`;
+                  }
+                  return `Last auto-scan: ${t}, ${c?.added ?? 0} new, ${c?.changed ?? 0} changed, ${c?.removed ?? 0} removed`;
+                })()}
+              </p>
+            )}
+
+            {(appState?.counts.failed_previews ?? 0) > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  void handleScan(true);
+                  backupDialogRef.current?.close();
+                }}
+                disabled={appState?.scanning}
+                className="w-full min-h-[44px] rounded-lg border border-amber-500/30 bg-amber-500/15 py-2 font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+              >
+                Retry {appState!.counts.failed_previews} failed previews
+              </button>
+            )}
+
             <div className="border-t border-zinc-800 pt-3 space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-zinc-200">Recent file activity</span>
-                <span className="text-[11px] text-zinc-500">Uploads, moves &amp; undos</span>
+                <span className="font-medium text-zinc-200">Nightly database backups</span>
+                <button
+                  type="button"
+                  disabled={backingUp}
+                  onClick={() => {
+                    setBackingUp(true);
+                    setRestoreStatus(null);
+                    void createBackup()
+                      .then((res) => {
+                        setBackupsInfo(res);
+                        setRestoreStatus(`Backup created: ${res.backup.name}`);
+                      })
+                      .catch((err) => {
+                        setRestoreStatus(err instanceof Error ? err.message : "Backup failed");
+                      })
+                      .finally(() => setBackingUp(false));
+                  }}
+                  className="min-h-[36px] rounded-md bg-amber-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                >
+                  {backingUp ? "Backing up..." : "Back up now"}
+                </button>
               </div>
-              {activityError && <p className="text-[11px] text-red-400">{activityError}</p>}
-              {fileOps.length > 0 ? (
-                <div className="max-h-44 overflow-y-auto rounded-lg bg-zinc-900 border border-zinc-800 divide-y divide-zinc-800/80">
-                  {fileOps.map((op) => (
-                    <div key={op.id} className="flex items-center justify-between gap-2 px-2.5 py-2 text-[11px]">
+              {backupsInfo?.last_backup?.status === "failed" && (
+                <p className="text-[11px] text-red-400">
+                  Last backup failed: {backupsInfo.last_backup.error || "integrity check failed"}
+                </p>
+              )}
+              {backupsInfo && backupsInfo.backups.length > 0 ? (
+                <div className="max-h-36 overflow-y-auto rounded-lg bg-zinc-900 border border-zinc-800 divide-y divide-zinc-800/80">
+                  {backupsInfo.backups.map((b) => (
+                    <div key={b.name} className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="uppercase font-mono text-[10px] text-amber-300">{op.op}</span>
-                          <span className="truncate font-medium text-zinc-200">
-                            {op.item_title || op.dst.split("/").pop()}
-                          </span>
-                          {op.undone && <span className="text-[10px] text-zinc-500">(undone)</span>}
+                        <div className="truncate font-mono text-zinc-200">
+                          {new Date(b.created * 1000).toLocaleString([], {
+                            month: "short",
+                            day: "numeric",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
                         </div>
-                        <div className="truncate font-mono text-[10px] text-zinc-400">
-                          {op.src ? `${op.src} → ${op.dst}` : op.dst}
-                        </div>
+                        <div className="truncate text-[10px] text-zinc-500">{b.name}</div>
                       </div>
-                      {op.op === "move" && !op.undone && (
-                        <button
-                          type="button"
-                          disabled={undoBusyId === op.id}
-                          onClick={() => void handleUndoOp(op.id)}
-                          className="shrink-0 min-h-[36px] inline-flex items-center gap-1 rounded bg-zinc-800 px-2.5 text-[11px] font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
+                      <div className="shrink-0 flex items-center gap-2">
+                        <span className="text-zinc-400 tabular-nums">{formatBytes(b.size)}</span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                            b.integrity_ok ? "bg-emerald-500/15 text-emerald-300" : "bg-red-500/15 text-red-300"
+                          }`}
                         >
-                          <RotateCcw className="w-3 h-3" />
-                          {undoBusyId === op.id ? "Undoing..." : "Undo"}
-                        </button>
-                      )}
+                          {b.integrity_ok ? "Integrity OK" : "Unverified"}
+                        </span>
+                      </div>
                     </div>
                   ))}
                 </div>
               ) : (
-                <p className="text-[11px] text-zinc-500">No uploads or folder moves recorded yet.</p>
+                <p className="text-[11px] text-zinc-500">
+                  {backupsInfo
+                    ? `No saved backups yet (runs nightly at ${backupsInfo.backup_time}, keeps ${backupsInfo.backup_keep}).`
+                    : "Loading backups..."}
+                </p>
               )}
             </div>
-          )}
 
-          <div className="flex gap-2">
-            <a
-              href="/api/backup/db"
-              download
-              className="flex-1 text-center rounded-lg bg-zinc-800 py-2 font-medium text-zinc-100 hover:bg-zinc-700"
-            >
-              Download SQLite backup
-            </a>
-            <a
-              href="/api/backup/json"
-              download
-              className="flex-1 text-center rounded-lg bg-zinc-800 py-2 font-medium text-zinc-100 hover:bg-zinc-700"
-            >
-              Export JSON metadata
-            </a>
-          </div>
+            <div className="flex gap-2">
+              <a
+                href="/api/backup/db"
+                download
+                className="flex-1 text-center rounded-lg bg-zinc-800 py-2 font-medium text-zinc-100 hover:bg-zinc-700"
+              >
+                Download SQLite backup
+              </a>
+              <a
+                href="/api/backup/json"
+                download
+                className="flex-1 text-center rounded-lg bg-zinc-800 py-2 font-medium text-zinc-100 hover:bg-zinc-700"
+              >
+                Export JSON metadata
+              </a>
+            </div>
 
-          <div className="border-t border-zinc-800 pt-3 space-y-2">
-            <label htmlFor="restore-db-input" className="block font-medium text-zinc-300">
-              Restore SQLite backup
-            </label>
-            <input
-              id="restore-db-input"
-              type="file"
-              accept=".db,.sqlite,.sqlite3"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (!f) return;
-                setRestoreStatus("Validating and restoring...");
-                void restoreDb(f)
-                  .then(() => {
-                    setRestoreStatus("Backup restored cleanly.");
-                    void loadData(query, true);
-                  })
-                  .catch((err) => {
-                    setRestoreStatus(err instanceof Error ? err.message : "Restore failed");
-                  });
-              }}
-              className="block w-full text-xs text-zinc-400 file:mr-3 file:rounded-md file:border-0 file:bg-zinc-800 file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-zinc-200 hover:file:bg-zinc-700"
-            />
-            {restoreStatus && <p className="text-amber-300">{restoreStatus}</p>}
+            <div className="border-t border-zinc-800 pt-3 space-y-2">
+              <label htmlFor="restore-db-input" className="block font-medium text-zinc-300">
+                Restore SQLite backup
+              </label>
+              <input
+                id="restore-db-input"
+                type="file"
+                accept=".db,.sqlite,.sqlite3"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (!f) return;
+                  setRestoreStatus("Validating and restoring...");
+                  void restoreDb(f)
+                    .then(() => {
+                      setRestoreStatus("Backup restored cleanly.");
+                      void loadData(query, true);
+                    })
+                    .catch((err) => {
+                      setRestoreStatus(err instanceof Error ? err.message : "Restore failed");
+                    });
+                }}
+                className="block w-full text-xs text-zinc-400 file:mr-3 file:rounded-md file:border-0 file:bg-zinc-800 file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-zinc-200 hover:file:bg-zinc-700"
+              />
+              {restoreStatus && <p className="text-amber-300">{restoreStatus}</p>}
+            </div>
           </div>
-        </div>
+        )}
+
+        {appState?.write_enabled && settingsTab === "trash" && (
+          <TrashPanel
+            trash={trashInfo}
+            loading={trashLoading}
+            busy={trashPanelBusy}
+            error={trashError}
+            onRefresh={() => void refreshTrash()}
+            onRestoreBatch={(batchId) => void handleRestoreTrash({ batch_id: batchId })}
+            onRestoreItems={(trashIds) => void handleRestoreTrash({ trash_ids: trashIds })}
+            onEmptySelected={(trashIds, tok) => void handleEmptyTrash({ trash_ids: trashIds, confirm: tok })}
+            onEmptyAll={(tok) => void handleEmptyTrash({ all: true, confirm: tok })}
+          />
+        )}
+
+        {appState?.write_enabled && settingsTab === "activity" && (
+          <div className="space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-zinc-200">Recent file activity</span>
+              <span className="text-[11px] text-zinc-500">Uploads, moves, trash &amp; purges</span>
+            </div>
+            {activityError && <p className="text-[11px] text-red-400">{activityError}</p>}
+            {fileOps.length > 0 ? (
+              <div className="max-h-80 overflow-y-auto rounded-lg bg-zinc-900 border border-zinc-800 divide-y divide-zinc-800/80">
+                {fileOps.map((op) => (
+                  <div key={op.id} className="flex items-center justify-between gap-2 px-2.5 py-2 text-[11px]">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="uppercase font-mono text-[10px] text-amber-300">{op.op}</span>
+                        <span className="truncate font-medium text-zinc-200">
+                          {op.item_title || (op.dst || op.src).split("/").pop()}
+                        </span>
+                        {op.undone && <span className="text-[10px] text-zinc-500">(undone)</span>}
+                      </div>
+                      <div className="truncate font-mono text-[10px] text-zinc-400">
+                        {op.src && op.dst ? `${op.src} → ${op.dst}` : op.dst || op.src}
+                      </div>
+                    </div>
+                    {(op.op === "move" || op.op === "trash") && !op.undone && (
+                      <button
+                        type="button"
+                        disabled={undoBusyId === op.id}
+                        onClick={() => void handleUndoOp(op.id)}
+                        className="shrink-0 min-h-[36px] inline-flex items-center gap-1 rounded bg-zinc-800 px-2.5 text-[11px] font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        {undoBusyId === op.id ? "Undoing..." : "Undo"}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[11px] text-zinc-500 py-6 text-center">No file operations recorded yet.</p>
+            )}
+          </div>
+        )}
       </dialog>
 
       <MoveDialog
@@ -2194,6 +2722,349 @@ export default function App() {
         onClose={() => setMoveTarget(null)}
         onMoved={handleMoveSuccess}
       />
+
+      {/* Batch Tag modal */}
+      {batchTagOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Bulk tag selected items"
+          className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/70 p-3"
+        >
+          <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-4 space-y-3 text-xs">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-medium text-zinc-100">Tag {selectedIds.length} selected items</h2>
+              <button
+                type="button"
+                onClick={() => setBatchTagOpen(false)}
+                aria-label="Close tag dialog"
+                className="p-1.5 text-zinc-400 hover:text-zinc-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const clean = batchTagInput.trim().toLowerCase();
+                if (!clean) return;
+                setBatchTagInput("");
+                void handlePatch({ ids: selectedIds, add_tags: [clean] });
+              }}
+              className="flex gap-2"
+            >
+              <input
+                value={batchTagInput}
+                onChange={(e) => setBatchTagInput(e.target.value)}
+                list="batch-tag-suggestions"
+                placeholder="Add a tag..."
+                autoFocus
+                className="flex-1 min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-xs text-zinc-100 placeholder:text-zinc-500"
+              />
+              <datalist id="batch-tag-suggestions">
+                {allTagNames.map((t) => (
+                  <option key={t} value={t} />
+                ))}
+              </datalist>
+              <button
+                type="submit"
+                className="min-h-[44px] rounded-lg bg-amber-500 px-4 font-medium text-zinc-950 hover:bg-amber-400"
+              >
+                Add tag
+              </button>
+            </form>
+            {(() => {
+              const selectedTags = Array.from(
+                new Set(items.filter((it) => selectedIds.includes(it.id)).flatMap((it) => it.tags))
+              ).sort();
+              return selectedTags.length > 0 ? (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] text-zinc-400">Tags on selected items (tap × to remove):</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {selectedTags.map((tag) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => void handlePatch({ ids: selectedIds, remove_tags: [tag] })}
+                        className="min-h-[32px] inline-flex items-center gap-1 rounded-full bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+                      >
+                        <span>#{tag}</span>
+                        <X className="w-3 h-3 text-zinc-400" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null;
+            })()}
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setBatchTagOpen(false)}
+                className="min-h-[40px] rounded-lg bg-zinc-800 px-4 text-xs text-zinc-200 hover:bg-zinc-700"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Batch Group modal */}
+      {batchGroupOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Add selected items to group"
+          className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/70 p-3"
+        >
+          <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-4 space-y-3 text-xs">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-medium text-zinc-100">Add {selectedIds.length} items to group</h2>
+              <button
+                type="button"
+                onClick={() => setBatchGroupOpen(false)}
+                aria-label="Close group dialog"
+                className="p-1.5 text-zinc-400 hover:text-zinc-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {(appState?.groups.length ?? 0) > 0 && (
+              <div className="max-h-44 overflow-y-auto space-y-1">
+                {(appState?.groups ?? []).map((g) => (
+                  <button
+                    key={g.id}
+                    type="button"
+                    onClick={() => {
+                      void handleAddGroupItems(g.id, selectedIds);
+                      setBatchGroupOpen(false);
+                    }}
+                    className="w-full min-h-[40px] flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-left hover:bg-zinc-800"
+                  >
+                    <span className="truncate font-medium text-zinc-100">
+                      <span className="text-zinc-400 mr-1.5">[{g.type}]</span>
+                      {g.name}
+                    </span>
+                    <span className="text-[11px] text-zinc-500 tabular-nums">{g.item_count}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const clean = batchGroupNewName.trim();
+                if (!clean) return;
+                void createGroup({ type: batchGroupNewType, name: clean })
+                  .then((created) => handleAddGroupItems(created.id, selectedIds))
+                  .then(() => {
+                    setBatchGroupNewName("");
+                    setBatchGroupOpen(false);
+                  })
+                  .catch((err) => setError(err instanceof Error ? err.message : "Failed to create group"));
+              }}
+              className="border-t border-zinc-800 pt-3 space-y-2"
+            >
+              <div className="text-[11px] font-medium text-zinc-300">Or create a new group</div>
+              <div className="flex gap-2">
+                <select
+                  aria-label="New group type"
+                  value={batchGroupNewType}
+                  onChange={(e) => setBatchGroupNewType(e.target.value as "project" | "pack" | "collection")}
+                  className="min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-xs text-zinc-200"
+                >
+                  <option value="project">Project</option>
+                  <option value="pack">Pack</option>
+                  <option value="collection">Collection</option>
+                </select>
+                <input
+                  value={batchGroupNewName}
+                  onChange={(e) => setBatchGroupNewName(e.target.value)}
+                  placeholder="Group name..."
+                  className="flex-1 min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-xs text-zinc-100 placeholder:text-zinc-500"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={!batchGroupNewName.trim()}
+                className="w-full min-h-[44px] rounded-lg bg-amber-500 font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-40"
+              >
+                Create &amp; add items
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Pick some modal from Junk Finder */}
+      {pickSubsetGroup && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Pick files from ${pickSubsetGroup.label}`}
+          className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/70 p-3"
+        >
+          <div className="w-full max-w-lg rounded-xl border border-zinc-800 bg-zinc-950 p-4 space-y-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="text-sm font-medium text-zinc-100 truncate">Pick files — {pickSubsetGroup.label}</h2>
+                <p className="text-[11px] text-zinc-400">{pickSubsetIds.length} of {pickSubsetGroup.items.length} selected</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPickSubsetGroup(null)}
+                aria-label="Close pick files dialog"
+                className="p-1.5 text-zinc-400 hover:text-zinc-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setPickSubsetIds(pickSubsetGroup.items.map((i) => i.id))}
+                className="min-h-[36px] rounded bg-zinc-800 px-2.5 text-zinc-200 hover:bg-zinc-700"
+              >
+                Select all
+              </button>
+              <button
+                type="button"
+                onClick={() => setPickSubsetIds([])}
+                className="min-h-[36px] rounded bg-zinc-800 px-2.5 text-zinc-200 hover:bg-zinc-700"
+              >
+                Select none
+              </button>
+            </div>
+            <div className="max-h-64 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-900 divide-y divide-zinc-800/70">
+              {pickSubsetGroup.items.map((it) => {
+                const checked = pickSubsetIds.includes(it.id);
+                return (
+                  <label
+                    key={it.id}
+                    className="flex items-center gap-2.5 px-2.5 py-2 min-h-[44px] cursor-pointer hover:bg-zinc-800/60"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setPickSubsetIds((prev) =>
+                          prev.includes(it.id) ? prev.filter((x) => x !== it.id) : [...prev, it.id]
+                        )
+                      }
+                      className="w-4 h-4 rounded border-zinc-600 bg-zinc-950 text-amber-500 shrink-0"
+                    />
+                    <span className="flex-1 min-w-0 truncate font-mono text-[11px] text-zinc-200">{it.rel_path}</span>
+                    <span className="shrink-0 text-[11px] text-zinc-500 tabular-nums">{formatBytes(it.size)}</span>
+                  </label>
+                );
+              })}
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPickSubsetGroup(null)}
+                className="min-h-[44px] rounded-lg bg-zinc-800 px-4 text-zinc-200 hover:bg-zinc-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={pickSubsetIds.length === 0}
+                onClick={() => {
+                  const chosen = pickSubsetGroup.items.filter((i) => pickSubsetIds.includes(i.id));
+                  requestTrash(chosen, false, pickSubsetGroup.label, () => void refreshJunk());
+                }}
+                className="min-h-[44px] rounded-lg bg-red-600 px-4 font-medium text-white hover:bg-red-500 disabled:opacity-40"
+              >
+                Trash {pickSubsetIds.length} selected
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Move to Trash confirm sheet */}
+      {trashModalTargets && (() => {
+        const summary = summarizeTrashTargets(trashModalTargets.items);
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirm move to Trash"
+            className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/75 p-3"
+          >
+            <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-4 space-y-3 text-xs shadow-2xl">
+              <div className="flex items-start gap-2.5">
+                <div className="p-2 rounded-lg bg-red-500/15 text-red-400 shrink-0">
+                  <Trash2 className="w-4 h-4" />
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <h2 className="text-sm font-semibold text-zinc-100">
+                    Move {summary.count} {summary.count === 1 ? "item" : "items"} ({formatBytes(summary.totalBytes)}) to Trash?
+                  </h2>
+                  <p className="text-zinc-400">
+                    Files move into <code className="font-mono text-zinc-300">{appState?.trash_dir ?? "_Stash_Trash"}</code>{" "}
+                    and stay recoverable with tags, groups, favorites, and notes intact.
+                  </p>
+                </div>
+              </div>
+              <ul className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 space-y-1 text-[11px] text-zinc-300">
+                {summary.sampleNames.map((n, idx) => (
+                  <li key={idx} className="truncate font-mono">
+                    {n}
+                  </li>
+                ))}
+                {summary.extraCount > 0 && (
+                  <li className="text-zinc-500">+ {summary.extraCount} more…</li>
+                )}
+              </ul>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={trashBusy}
+                  onClick={() => setTrashModalTargets(null)}
+                  className="min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-800 px-4 font-medium text-zinc-200 hover:bg-zinc-700"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={trashBusy}
+                  onClick={() => void confirmTrash()}
+                  className="min-h-[44px] rounded-lg bg-red-600 px-4 font-medium text-white hover:bg-red-500 disabled:opacity-50"
+                >
+                  {trashBusy ? "Moving..." : "Move to Trash"}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 10s Undo toast after trashing */}
+      {undoToast && (
+        <div
+          role="status"
+          className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-16 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 rounded-xl border border-zinc-700 bg-zinc-900/95 backdrop-blur px-3.5 py-2 text-xs text-zinc-100 shadow-2xl max-w-[92vw]"
+        >
+          <span className="truncate">{undoToast.label}</span>
+          <button
+            type="button"
+            onClick={() => void handleUndoTrashToast()}
+            className="min-h-[36px] shrink-0 rounded-md bg-amber-500 px-2.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
+          >
+            Undo
+          </button>
+          <button
+            type="button"
+            onClick={() => setUndoToast(null)}
+            aria-label="Dismiss notification"
+            className="p-1 text-zinc-400 hover:text-zinc-100"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }
