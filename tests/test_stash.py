@@ -890,6 +890,67 @@ def test_bucket_filters_recent_sorts_and_v4_to_v5_migration(tmp_path: Path) -> N
         assert rel_res["items"][0]["rel_path"] == "guide.pdf"
 
 
+def test_favorites_endpoints_persistence_rescan_move_and_backup(tmp_path: Path) -> None:
+    import gzip
+
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    p1 = lib / "brush_alpha.png"
+    p2 = lib / "other.png"
+    Image.new("RGB", (64, 64), (200, 120, 40)).save(p1, format="PNG")
+    Image.new("RGB", (64, 64), (40, 120, 200)).save(p2, format="PNG")
+
+    cfg = _write_cfg(tmp_path, lib)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+        items = {i["rel_path"]: i for i in client.get("/api/items").json()["items"]}
+        item_id = items["brush_alpha.png"]["id"]
+
+        # PUT/DELETE /api/items/{id}/favorite + favorite=true filter
+        put_res = client.put(f"/api/items/{item_id}/favorite")
+        assert put_res.status_code == 200
+        assert put_res.json()["favorite"] is True
+
+        favs = client.get("/api/items?favorite=true").json()
+        assert favs["total"] == 1
+        assert favs["items"][0]["id"] == item_id
+
+        # Backup while favorited (to verify backup preserves favorites)
+        b_res = client.post("/api/backups")
+        assert b_res.status_code == 200
+        gz_path = (tmp_path / "data" / "backups" / b_res.json()["backup"]["name"])
+
+        # Rescan after file content changes -> favorite is preserved
+        Image.new("RGB", (80, 80), (10, 220, 50)).save(p1, format="PNG")
+        app.state.run_scan_sync()
+        after_edit = client.get(f"/api/items/{item_id}").json()
+        assert after_edit["favorite"] is True
+
+        # Move/rename file -> hash matches 1-to-1 -> UUID and favorite are preserved
+        moved = lib / "renamed_brush.png"
+        p1.rename(moved)
+        app.state.run_scan_sync()
+        after_move = client.get(f"/api/items/{item_id}").json()
+        assert after_move["rel_path"] == "renamed_brush.png"
+        assert after_move["favorite"] is True
+
+        # DELETE removes favorite
+        del_res = client.delete(f"/api/items/{item_id}/favorite")
+        assert del_res.status_code == 200
+        assert del_res.json()["favorite"] is False
+        assert client.get("/api/items?favorite=true").json()["total"] == 0
+
+        # Restore from backup -> favorite=True returns cleanly
+        raw_db = gzip.decompress(gz_path.read_bytes())
+        restore_res = client.post("/api/restore/db", content=raw_db)
+        assert restore_res.status_code == 200
+        restored_favs = client.get("/api/items?favorite=true").json()
+        assert restored_favs["total"] == 1
+        assert restored_favs["items"][0]["id"] == item_id
+
+
+
 
 
 

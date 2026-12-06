@@ -7,6 +7,7 @@ import {
   FolderKanban,
   FolderOpen,
   Grid2x2,
+  Heart,
   Inbox,
   Layers,
   LayoutList,
@@ -39,6 +40,7 @@ import {
   reconcileItem,
   removeGroupItems,
   restoreDb,
+  setItemFavorite,
   triggerScan,
   type AppState,
   type BackupsResponse,
@@ -56,6 +58,8 @@ function queryFromUrl(): ItemQuery {
   const v = p.get("view");
   const view: ViewMode =
     v === "inbox" || v === "projects" || v === "packs" || v === "ideas" || v === "favorites" ? v : "library";
+  const rawTypes = p.getAll("types").flatMap((s) => s.split(",")).map((s) => s.trim()).filter(Boolean);
+  const rd = p.get("recent_days") ?? "";
   return {
     view,
     q: p.get("q") ?? "",
@@ -63,11 +67,14 @@ function queryFromUrl(): ItemQuery {
     app: p.get("app") ?? "",
     tag: p.get("tag") ?? "",
     ext: p.get("ext") ?? "",
+    types: Array.from(new Set(rawTypes)),
+    recent_days: rd === "7" || rd === "30" || rd === "90" ? rd : "",
+    favorite: p.get("favorite") === "true",
     review: p.get("review") ?? "",
     availability: p.get("availability") ?? "",
     group_id: p.get("group") ?? "",
     duplicates: p.get("duplicates") === "true",
-    sort: p.get("sort") ?? "recent",
+    sort: p.get("sort") ?? "newest",
   };
 }
 
@@ -79,11 +86,14 @@ function writeQueryToUrl(q: ItemQuery) {
   if (q.app) p.set("app", q.app);
   if (q.tag) p.set("tag", q.tag);
   if (q.ext) p.set("ext", q.ext);
+  if (q.types.length > 0) p.set("types", q.types.join(","));
+  if (q.recent_days) p.set("recent_days", q.recent_days);
+  if (q.favorite) p.set("favorite", "true");
   if (q.review) p.set("review", q.review);
   if (q.availability) p.set("availability", q.availability);
   if (q.group_id) p.set("group", q.group_id);
   if (q.duplicates) p.set("duplicates", "true");
-  if (q.sort !== "recent") p.set("sort", q.sort);
+  if (q.sort && q.sort !== "newest") p.set("sort", q.sort);
   const str = p.toString();
   const next = str ? `${window.location.pathname}?${str}` : window.location.pathname;
   window.history.replaceState(null, "", next);
@@ -183,6 +193,21 @@ export default function App() {
         await loadData(query, true);
       } catch (e) {
         setError(e instanceof Error ? e.message : "Failed to save changes");
+      }
+    },
+    [query, loadData]
+  );
+
+  const handleToggleFavorite = useCallback(
+    async (item: Item) => {
+      const next = !item.favorite;
+      setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, favorite: next } : it)));
+      try {
+        await setItemFavorite(item.id, next);
+        await loadData(query, true);
+      } catch (e) {
+        setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, favorite: item.favorite } : it)));
+        setError(e instanceof Error ? e.message : "Failed to update favorite");
       }
     },
     [query, loadData]
@@ -379,15 +404,21 @@ export default function App() {
       app: "",
       tag: "",
       ext: "",
+      types: [],
+      recent_days: "",
+      favorite: false,
       review: "",
       availability: "",
       group_id: prev.group_id,
       duplicates: false,
-      sort: "recent",
+      sort: "newest",
     }));
   }
 
   const activeFilters = [
+    ...query.types.map((t) => ({ key: "types" as keyof ItemQuery, val: t, label: `Type: ${t}` })),
+    query.recent_days && { key: "recent_days", label: `Recent: ${query.recent_days}d` },
+    query.favorite && { key: "favorite", label: "Favorites" },
     query.kind && { key: "kind", label: `Kind: ${query.kind}` },
     query.app && { key: "app", label: `App: ${query.app}` },
     query.tag && { key: "tag", label: `Tag: ${query.tag}` },
@@ -395,7 +426,7 @@ export default function App() {
     query.review && { key: "review", label: `Review: ${query.review}` },
     query.availability && { key: "availability", label: `Availability: ${query.availability}` },
     query.duplicates && { key: "duplicates", label: "Duplicates only" },
-  ].filter(Boolean) as { key: keyof ItemQuery; label: string }[];
+  ].filter(Boolean) as { key: keyof ItemQuery; val?: string; label: string }[];
 
   const hasFixtureRoot = appState?.roots.some((r) => r.is_fixture) ?? false;
   const unavailableRoots = appState?.roots.filter((r) => r.status === "unavailable") ?? [];
@@ -919,10 +950,18 @@ export default function App() {
             <div className="flex flex-wrap items-center gap-1.5">
               {activeFilters.map((f) => (
                 <button
-                  key={f.key}
+                  key={`${String(f.key)}-${f.val ?? ""}`}
                   type="button"
                   onClick={() =>
-                    setQuery((p) => ({ ...p, [f.key]: f.key === "duplicates" ? false : "" }))
+                    setQuery((p) => {
+                      if (f.key === "types" && f.val) {
+                        return { ...p, types: p.types.filter((t) => t !== f.val) };
+                      }
+                      if (f.key === "duplicates" || f.key === "favorite") {
+                        return { ...p, [f.key]: false };
+                      }
+                      return { ...p, [f.key]: "" };
+                    })
                   }
                   className="inline-flex items-center gap-1 rounded-full bg-zinc-800 px-2.5 py-0.5 text-xs text-zinc-200 hover:bg-zinc-700"
                 >
@@ -1048,71 +1087,85 @@ export default function App() {
                     const selected = selectedIds.includes(item.id);
                     const imgUrl = previewImageUrl(item, "s");
                     return (
-                      <button
+                      <div
                         key={item.id}
-                        type="button"
-                        onClick={(e) => selectTile(item.id, e.metaKey || e.ctrlKey)}
-                        className={`asset-tile group text-left rounded-lg overflow-hidden bg-zinc-900 border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                        className={`asset-tile group relative rounded-lg overflow-hidden bg-zinc-900 border transition-colors ${
                           selected
                             ? "border-amber-500 ring-1 ring-amber-500"
                             : "border-zinc-800/90 hover:border-zinc-700"
                         }`}
                       >
-                        <div className="relative aspect-[4/3] bg-zinc-800/55 flex items-center justify-center p-2 overflow-hidden">
-                          {imgUrl ? (
-                            <img
-                              src={imgUrl}
-                              alt={item.title}
-                              loading="lazy"
-                              className="max-w-full max-h-full object-contain"
-                            />
-                          ) : (
-                            <div className="flex flex-col items-center gap-1.5 text-zinc-400">
-                              <KindGlyph item={item} className="w-7 h-7" />
-                              <span className="text-[10px] font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-300">
-                                {item.ext || "file"}
+                        <button
+                          type="button"
+                          onClick={(e) => selectTile(item.id, e.metaKey || e.ctrlKey)}
+                          className="w-full text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                        >
+                          <div className="relative aspect-[4/3] bg-zinc-800/55 flex items-center justify-center p-2 overflow-hidden">
+                            {imgUrl ? (
+                              <img
+                                src={imgUrl}
+                                alt={item.title}
+                                loading="lazy"
+                                className="max-w-full max-h-full object-contain"
+                              />
+                            ) : (
+                              <div className="flex flex-col items-center gap-1.5 text-zinc-400">
+                                <KindGlyph item={item} className="w-7 h-7" />
+                                <span className="text-[10px] font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-300">
+                                  {item.ext || "file"}
+                                </span>
+                              </div>
+                            )}
+
+                            {(selectMode || selected) && (
+                              <span
+                                className={`absolute top-2 right-2 w-5 h-5 rounded-full flex items-center justify-center border ${
+                                  selected
+                                    ? "bg-amber-500 border-amber-500 text-zinc-950"
+                                    : "bg-zinc-950/70 border-zinc-500 text-transparent"
+                                }`}
+                              >
+                                <Check className="w-3 h-3" strokeWidth={3} />
                               </span>
-                            </div>
-                          )}
+                            )}
 
-                          {(selectMode || selected) && (
-                            <span
-                              className={`absolute top-2 right-2 w-5 h-5 rounded-full flex items-center justify-center border ${
-                                selected
-                                  ? "bg-amber-500 border-amber-500 text-zinc-950"
-                                  : "bg-zinc-950/70 border-zinc-500 text-transparent"
-                              }`}
-                            >
-                              <Check className="w-3 h-3" strokeWidth={3} />
+                            {item.availability !== "present" && (
+                              <span className="absolute bottom-1.5 left-1.5 rounded bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-950 capitalize">
+                                {item.availability}
+                              </span>
+                            )}
+                            {item.availability === "present" && item.reconcile_candidates.length > 0 && (
+                              <span className="absolute bottom-1.5 left-1.5 rounded bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-950">
+                                Possible move
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="px-2.5 py-2 flex items-center justify-between gap-2">
+                            <span className="truncate text-xs font-medium text-zinc-200">{item.title}</span>
+                            <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono uppercase text-zinc-400">
+                              {item.ext || item.kind}
                             </span>
-                          )}
+                          </div>
+                        </button>
 
-                          {item.favorite && (
-                            <Star
-                              className="w-3.5 h-3.5 text-amber-400 absolute top-2 left-2 drop-shadow"
-                              fill="currentColor"
-                            />
-                          )}
-
-                          {item.availability !== "present" && (
-                            <span className="absolute bottom-1.5 left-1.5 rounded bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-950 capitalize">
-                              {item.availability}
-                            </span>
-                          )}
-                          {item.availability === "present" && item.reconcile_candidates.length > 0 && (
-                            <span className="absolute bottom-1.5 left-1.5 rounded bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-medium text-zinc-950">
-                              Possible move
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="px-2.5 py-2 flex items-center justify-between gap-2">
-                          <span className="truncate text-xs font-medium text-zinc-200">{item.title}</span>
-                          <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono uppercase text-zinc-400">
-                            {item.ext || item.kind}
-                          </span>
-                        </div>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleToggleFavorite(item);
+                          }}
+                          aria-label={item.favorite ? `Remove ${item.title} from favorites` : `Favorite ${item.title}`}
+                          aria-pressed={item.favorite}
+                          className={`absolute top-1 left-1 z-10 flex items-center justify-center w-9 h-9 md:w-7 md:h-7 rounded-full transition-opacity focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                            item.favorite
+                              ? "text-rose-400 bg-zinc-950/75 opacity-100"
+                              : "text-zinc-300 bg-zinc-950/55 opacity-85 md:opacity-0 md:group-hover:opacity-100 focus:opacity-100 hover:text-rose-300"
+                          }`}
+                        >
+                          <Heart className="w-4 h-4 md:w-3.5 md:h-3.5 drop-shadow" fill={item.favorite ? "currentColor" : "none"} />
+                        </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -1140,7 +1193,7 @@ export default function App() {
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center gap-2">
                             <span className="truncate text-sm font-medium text-zinc-100">{item.title}</span>
-                            {item.favorite && <Star className="w-3 h-3 text-amber-400 shrink-0" fill="currentColor" />}
+                            {item.favorite && <Heart className="w-3 h-3 text-rose-400 shrink-0" fill="currentColor" />}
                           </div>
                           <div className="truncate text-xs text-zinc-500">{item.rel_path}</div>
                         </div>

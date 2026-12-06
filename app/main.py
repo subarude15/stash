@@ -634,6 +634,22 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
             raise HTTPException(status_code=404, detail="No matching items")
         return {"items": updated}
 
+    @app.put("/api/items/{item_id}/favorite")
+    def set_favorite(item_id: str) -> dict[str, Any]:
+        with db_lock:
+            updated = db.patch_items(conn, [item_id], {"favorite": True})
+        if not updated:
+            raise HTTPException(status_code=404, detail="Item not found")
+        return updated[0]
+
+    @app.delete("/api/items/{item_id}/favorite")
+    def clear_favorite(item_id: str) -> dict[str, Any]:
+        with db_lock:
+            updated = db.patch_items(conn, [item_id], {"favorite": False})
+        if not updated:
+            raise HTTPException(status_code=404, detail="Item not found")
+        return updated[0]
+
     @app.post("/api/items/forget")
     def forget_items(payload: ForgetRequest) -> dict[str, int]:
         with db_lock:

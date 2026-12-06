@@ -9,9 +9,9 @@ import {
   FileCode2,
   FileText,
   FolderArchive,
+  Heart,
   Layers,
   Paintbrush,
-  Star,
   Type,
   X,
 } from "lucide-react";
@@ -214,11 +214,12 @@ export function Inspector({
             type="button"
             onClick={() => void onPatch({ ids: [item.id], favorite: !item.favorite })}
             aria-label={item.favorite ? "Remove from favorites" : "Add to favorites"}
+            aria-pressed={item.favorite}
             className={`flex items-center justify-center min-w-[44px] min-h-[44px] lg:min-w-8 lg:min-h-8 rounded-md hover:bg-zinc-800 transition-colors ${
-              item.favorite ? "text-amber-400" : "text-zinc-400"
+              item.favorite ? "text-rose-400" : "text-zinc-400"
             }`}
           >
-            <Star className="w-4 h-4" fill={item.favorite ? "currentColor" : "none"} />
+            <Heart className="w-4 h-4" fill={item.favorite ? "currentColor" : "none"} />
           </button>
           <button
             type="button"

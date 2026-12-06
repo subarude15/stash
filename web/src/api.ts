@@ -99,6 +99,12 @@ export interface RootInfo {
   item_count: number;
 }
 
+export interface BucketCount {
+  id: string;
+  label: string;
+  count: number;
+}
+
 export interface AppState {
   scanning: boolean;
   roots: RootInfo[];
@@ -117,6 +123,7 @@ export interface AppState {
     apps: string[];
     tags: { name: string; count: number }[];
     exts: string[];
+    buckets: BucketCount[];
   };
   groups: GroupInfo[];
   last_scheduled_scan_started: number | null;
@@ -132,6 +139,9 @@ export interface ItemQuery {
   app: string;
   tag: string;
   ext: string;
+  types: string[];
+  recent_days: string;
+  favorite: boolean;
   review: string;
   availability: string;
   group_id: string;
@@ -165,7 +175,11 @@ export function fetchState(): Promise<AppState> {
   return req("/api/state");
 }
 
-export function fetchItems(query: ItemQuery, limit = 200, offset = 0): Promise<{ items: Item[]; total: number }> {
+export function fetchItems(
+  query: ItemQuery,
+  limit = 200,
+  offset = 0
+): Promise<{ items: Item[]; total: number; buckets: BucketCount[] }> {
   const p = new URLSearchParams();
   p.set("view", query.view === "projects" || query.view === "packs" ? "library" : query.view);
   if (query.q.trim()) p.set("q", query.q.trim());
@@ -173,6 +187,9 @@ export function fetchItems(query: ItemQuery, limit = 200, offset = 0): Promise<{
   if (query.app) p.set("app", query.app);
   if (query.tag) p.set("tag", query.tag);
   if (query.ext) p.set("ext", query.ext);
+  if (query.types.length > 0) p.set("types", query.types.join(","));
+  if (query.recent_days) p.set("recent_days", query.recent_days);
+  if (query.favorite) p.set("favorite", "true");
   if (query.review) p.set("review", query.review);
   if (query.availability) p.set("availability", query.availability);
   if (query.group_id) p.set("group_id", query.group_id);
@@ -181,6 +198,10 @@ export function fetchItems(query: ItemQuery, limit = 200, offset = 0): Promise<{
   p.set("limit", String(limit));
   p.set("offset", String(offset));
   return req(`/api/items?${p.toString()}`);
+}
+
+export function setItemFavorite(itemId: string, favorite: boolean): Promise<Item> {
+  return req(`/api/items/${itemId}/favorite`, { method: favorite ? "PUT" : "DELETE" });
 }
 
 export function patchItems(payload: PatchPayload): Promise<{ items: Item[] }> {
