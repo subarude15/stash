@@ -318,12 +318,20 @@ def generate_pending_previews(
     cache_dir: Path,
     workers: int = 2,
     root_id: int | None = None,
+    item_ids: list[str] | None = None,
+    path_overrides: dict[str, str] | None = None,
 ) -> dict[str, int]:
     where = "WHERE i.preview = 'pending' AND i.availability = 'present'"
     params: list[Any] = []
     if root_id is not None:
         where += " AND i.root_id = ?"
         params.append(root_id)
+    if item_ids is not None:
+        if not item_ids:
+            return {"ok": 0, "none": 0, "failed": 0}
+        ph = ",".join("?" * len(item_ids))
+        where += f" AND i.id IN ({ph})"
+        params.extend(item_ids)
 
     rows = conn.execute(
         f"""
@@ -336,6 +344,7 @@ def generate_pending_previews(
 
     stats = {"ok": 0, "none": 0, "failed": 0}
     jobs: list[tuple[str, str, str, Path, Path]] = []
+    overrides = path_overrides or {}
 
     for row in rows:
         ext = row["ext"].lower()
@@ -348,7 +357,8 @@ def generate_pending_previews(
             stats["failed"] += 1
             continue
 
-        root_real = os.path.realpath(row["root_path"])
+        override_root = overrides.get(row["id"])
+        root_real = os.path.realpath(override_root if override_root else row["root_path"])
         src_path = os.path.join(root_real, row["rel_path"])
         if os.path.islink(src_path) or not os.path.realpath(src_path).startswith(root_real + os.sep):
             conn.execute("UPDATE items SET preview = 'failed' WHERE id = ?", (row["id"],))

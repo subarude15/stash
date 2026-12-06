@@ -803,7 +803,7 @@ def test_bucket_filters_recent_sorts_and_v4_to_v5_migration(tmp_path: Path) -> N
 
     migrated = db_mod.connect(mig_path)
     db_mod.init_db(migrated)
-    assert migrated.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert migrated.execute("PRAGMA user_version").fetchone()[0] == db_mod.SCHEMA_VERSION
     cols = {r[1] for r in migrated.execute("PRAGMA table_info(items)")}
     assert {"favorite", "first_seen"} <= cols
     row = migrated.execute("SELECT favorite, first_seen FROM items WHERE id = 'i1'").fetchone()
@@ -948,6 +948,335 @@ def test_favorites_endpoints_persistence_rescan_move_and_backup(tmp_path: Path) 
         restored_favs = client.get("/api/items?favorite=true").json()
         assert restored_favs["total"] == 1
         assert restored_favs["items"][0]["id"] == item_id
+
+
+def _write_cfg_with_write(
+    tmp_path: Path,
+    ro_root: Path,
+    *,
+    write_root: Path | None = None,
+    enabled: bool = True,
+    excludes: list[str] | None = None,
+    max_upload_mb: int = 2048,
+    loose_folders: list[str] | None = None,
+) -> Path:
+    cfg = tmp_path / "stash_write.toml"
+    data = tmp_path / "data"
+    cache = tmp_path / "data" / "cache"
+    exc = excludes or ["@eaDir", "#recycle", "._*", ".DS_Store", "_Software_Installers"]
+    exc_toml = ", ".join(f'"{e}"' for e in exc)
+    loose = loose_folders if loose_folders is not None else ["", "00_Active"]
+    loose_toml = ", ".join(f'"{f}"' for f in loose)
+    w_root = write_root or ro_root
+    cfg.write_text(
+        f'data_dir = "{data}"\n'
+        f'cache_dir = "{cache}"\n'
+        f'preview_workers = 1\n'
+        f'exclude = [{exc_toml}]\n\n'
+        f'[[roots]]\n'
+        f'name = "Fixture library"\n'
+        f'path = "{ro_root}"\n'
+        f'display_path = "Fixture library"\n'
+        f'is_fixture = true\n\n'
+        f'[write]\n'
+        f'enabled = {"true" if enabled else "false"}\n'
+        f'root = "{w_root}"\n'
+        f'max_upload_mb = {max_upload_mb}\n'
+        f'loose_folders = [{loose_toml}]\n',
+        encoding="utf-8",
+    )
+    return cfg
+
+
+def test_writes_disabled_returns_403_and_v5_to_v6_migration(tmp_path: Path) -> None:
+    import sqlite3
+    from app import db as db_mod
+
+    # 1. Migrate a synthetic SCHEMA_VERSION 5 DB copy (with favorite items) to v6
+    v5_path = tmp_path / "v5_stash.db"
+    c5 = sqlite3.connect(str(v5_path))
+    c5.row_factory = sqlite3.Row
+    c5.executescript(db_mod.SCHEMA_SQL + db_mod.SCHEMA_V2_SQL + db_mod.SCHEMA_V4_SQL + db_mod.SCHEMA_V5_SQL)
+    c5.execute("INSERT INTO roots(id, name, path, display_path) VALUES (1, 'Lib', '/library', 'Lib')")
+    c5.execute(
+        "INSERT INTO items(id, root_id, rel_path, ext, size, mtime_ns, kind, title, favorite, first_seen, last_seen) "
+        "VALUES ('keep-me', 1, 'brush.png', 'png', 512, 1000, 'image', 'Brush', 1, 100.0, 100.0)"
+    )
+    c5.execute("PRAGMA user_version = 5")
+    c5.commit()
+    c5.close()
+
+    mig = db_mod.connect(v5_path)
+    db_mod.init_db(mig)
+    assert mig.execute("PRAGMA user_version").fetchone()[0] == 6
+    tables = {r[0] for r in mig.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "file_ops" in tables
+    kept = mig.execute("SELECT id, favorite, rel_path FROM items WHERE id = 'keep-me'").fetchone()
+    assert kept["favorite"] == 1 and kept["rel_path"] == "brush.png"
+    mig.close()
+
+    # 2. Default / disabled write config must return 403 on all write/organize endpoints
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "a.png").write_bytes(b"img")
+    cfg = _write_cfg_with_write(tmp_path, lib, enabled=False)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        st = client.get("/api/state").json()
+        assert st["write_enabled"] is False
+        assert client.get("/api/folders").status_code == 403
+        assert client.post("/api/upload/suggest", json={"filenames": ["a.png"]}).status_code == 403
+        assert client.post("/api/upload", files=[("files", ("x.png", b"data", "image/png"))]).status_code == 403
+        assert client.post("/api/items/move", json={"item_ids": ["x"], "folder": "dest"}).status_code == 403
+        assert client.get("/api/organize/suggestions").status_code == 403
+        assert client.post("/api/organize/skip", json={"item_id": "x"}).status_code == 403
+        assert client.get("/api/file-ops").status_code == 403
+        assert client.post("/api/file-ops/abc/undo").status_code == 403
+
+
+def test_writer_safety_escape_no_overwrite_no_delete_and_excludes(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    outside = tmp_path / "outside"
+    lib.mkdir()
+    outside.mkdir()
+    (outside / "secret.png").write_bytes(b"secret")
+    (lib / "escape_dir").symlink_to(outside)
+
+    cfg = _write_cfg_with_write(tmp_path, lib, enabled=True, max_upload_mb=1)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32), (10, 20, 30)).save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        # Path traversal (..), absolute path, symlink target, and excluded patterns all rejected with 403
+        assert client.post(
+            "/api/upload",
+            data={"folder": "../outside"},
+            files=[("files", ("a.png", png_bytes, "image/png"))],
+        ).status_code == 403
+        assert client.post(
+            "/api/upload",
+            data={"folder": "/etc"},
+            files=[("files", ("a.png", png_bytes, "image/png"))],
+        ).status_code == 403
+        assert client.post(
+            "/api/upload",
+            data={"folder": "escape_dir"},
+            files=[("files", ("a.png", png_bytes, "image/png"))],
+        ).status_code == 403
+        assert client.post(
+            "/api/upload",
+            data={"folder": "_Software_Installers"},
+            files=[("files", ("a.png", png_bytes, "image/png"))],
+        ).status_code == 403
+        assert client.post(
+            "/api/upload",
+            data={"folder": "Textures"},
+            files=[("files", (".DS_Store", png_bytes, "application/octet-stream"))],
+        ).status_code == 403
+
+        # Client filename traversal gets sanitized safely inside folder (never escapes lib)
+        # Never overwrite: uploading same filename twice auto-suffixes " (2)"
+        r1 = client.post(
+            "/api/upload",
+            data={"folder": "Textures"},
+            files=[("files", ("grain.png", png_bytes, "image/png"))],
+        )
+        assert r1.status_code == 201
+        assert r1.json()["items"][0]["rel_path"] == "Textures/grain.png"
+
+        r2 = client.post(
+            "/api/upload",
+            data={"folder": "Textures"},
+            files=[("files", ("grain.png", b"second-" + png_bytes, "image/png"))],
+        )
+        assert r2.status_code == 201
+        assert r2.json()["items"][0]["rel_path"] == "Textures/grain (2).png"
+        assert (lib / "Textures" / "grain.png").read_bytes() == png_bytes
+        assert (lib / "Textures" / "grain (2).png").read_bytes() == b"second-" + png_bytes
+
+        # Size cap enforcement leaves no partial/corrupt files or deletions behind
+        too_big = b"x" * (1024 * 1024 + 64)
+        r_big = client.post(
+            "/api/upload",
+            data={"folder": "Textures"},
+            files=[("files", ("huge.bin", too_big, "application/octet-stream"))],
+        )
+        assert r_big.status_code == 413
+        assert not (lib / "Textures" / "huge.bin").exists()
+        assert not list((lib / "Textures").glob(".stash-upload-*"))
+        assert (outside / "secret.png").read_bytes() == b"secret"
+
+        # Exclude honored on move destination too
+        item_id = r1.json()["items"][0]["id"]
+        mv_excl = client.post(
+            "/api/items/move",
+            json={"item_ids": [item_id], "folder": "_Software_Installers"},
+        )
+        assert mv_excl.status_code == 403
+        assert (lib / "Textures" / "grain.png").exists()
+
+
+def test_upload_immediate_index_preview_tags_group_note_and_shortcut_form(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    cfg = _write_cfg_with_write(tmp_path, lib, enabled=True)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        grp = client.post("/api/groups", json={"type": "project", "name": "Summer Merch"}).json()
+
+        buf1 = io.BytesIO()
+        Image.new("RGB", (64, 64), (210, 120, 40)).save(buf1, format="PNG")
+        buf2 = io.BytesIO()
+        Image.new("RGB", (48, 48), (40, 140, 210)).save(buf2, format="PNG")
+
+        # Shortcut-friendly form: comma-separated tags + group name + new_subfolder + note
+        res = client.post(
+            "/api/upload",
+            data={
+                "folder": "Projects",
+                "new_subfolder": "Summer2026",
+                "tags": "halftone, screenprint",
+                "group": "Summer Merch",
+                "note": "Uploaded from iPhone Shortcut",
+            },
+            files=[
+                ("files", ("badge_front.png", buf1.getvalue(), "image/png")),
+                ("files", ("badge_back.png", buf2.getvalue(), "image/png")),
+            ],
+        )
+        assert res.status_code == 201
+        data = res.json()
+        assert len(data["items"]) == 2
+        assert len(data["ops"]) == 2
+        for it in data["items"]:
+            assert it["rel_path"].startswith("Projects/Summer2026/")
+            assert "halftone" in it["tags"]
+            assert "screenprint" in it["tags"]
+            assert it["notes"] == "Uploaded from iPhone Shortcut"
+            assert [g["id"] for g in it["groups"]] == [grp["id"]]
+            assert it["preview"] == "ok"
+            assert client.get(f"/api/items/{it['id']}/thumb/s").status_code == 200
+
+        # Immediately searchable without running scan_all
+        q = client.get("/api/items?q=Summer2026&tag=screenprint").json()
+        assert q["total"] == 2
+        folders = {f["path"]: f for f in client.get("/api/folders").json()["folders"]}
+        assert "Projects/Summer2026" in folders
+        assert folders["Projects/Summer2026"]["recent_count"] == 2
+
+
+def test_move_preserves_metadata_records_file_ops_and_undo_checks_spot(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    (lib / "00_Active").mkdir(parents=True)
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (90, 180, 120)).save(buf, format="PNG")
+    (lib / "00_Active" / "skull_grain.png").write_bytes(buf.getvalue())
+
+    cfg = _write_cfg_with_write(tmp_path, lib, enabled=True)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+        item = client.get("/api/items").json()["items"][0]
+        iid = item["id"]
+        grp = client.post("/api/groups", json={"type": "collection", "name": "Skulls"}).json()
+        client.patch("/api/items", json={"ids": [iid], "add_tags": ["ink", "dark"], "favorite": True, "review": "reviewed"})
+        client.post(f"/api/groups/{grp['id']}/items", json={"item_ids": [iid]})
+
+        # Move to Textures/Ink (creating subfolder)
+        mv = client.post(
+            "/api/items/move",
+            json={"item_ids": [iid], "folder": "Textures", "new_subfolder": "Ink"},
+        )
+        assert mv.status_code == 200
+        moved_item = mv.json()["items"][0]
+        assert moved_item["id"] == iid
+        assert moved_item["rel_path"] == "Textures/Ink/skull_grain.png"
+        assert moved_item["favorite"] is True
+        assert moved_item["review"] == "reviewed"
+        assert set(moved_item["tags"]) >= {"ink", "dark"}
+        assert [g["id"] for g in moved_item["groups"]] == [grp["id"]]
+        assert moved_item["preview"] == "ok"
+        assert not (lib / "00_Active" / "skull_grain.png").exists()
+        assert (lib / "Textures" / "Ink" / "skull_grain.png").exists()
+
+        # Recorded in file_ops
+        ops = client.get("/api/file-ops").json()["ops"]
+        move_op = ops[0]
+        assert move_op["op"] == "move"
+        assert move_op["src"] == "00_Active/skull_grain.png"
+        assert move_op["dst"] == "Textures/Ink/skull_grain.png"
+        assert move_op["undone"] is False
+
+        # If original spot is occupied, undo returns 409 and refuses to overwrite!
+        (lib / "00_Active" / "skull_grain.png").write_bytes(b"blocker")
+        blocked = client.post(f"/api/file-ops/{move_op['id']}/undo")
+        assert blocked.status_code == 409
+        assert (lib / "00_Active" / "skull_grain.png").read_bytes() == b"blocker"
+        assert (lib / "Textures" / "Ink" / "skull_grain.png").exists()
+
+        # Once original spot is free, undo restores exact path and records undone state
+        (lib / "00_Active" / "skull_grain.png").unlink()
+        undone = client.post(f"/api/file-ops/{move_op['id']}/undo")
+        assert undone.status_code == 200
+        assert undone.json()["op"]["undone"] is True
+        assert undone.json()["item"]["rel_path"] == "00_Active/skull_grain.png"
+        assert (lib / "00_Active" / "skull_grain.png").exists()
+        assert not (lib / "Textures" / "Ink" / "skull_grain.png").exists()
+
+
+def test_suggestions_organize_queue_and_group_dominant_folder_prompt(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    (lib / "Textures" / "Halftone").mkdir(parents=True)
+    (lib / "Fonts" / "Display").mkdir(parents=True)
+    (lib / "00_Active").mkdir(parents=True)
+
+    for idx in range(3):
+        p = lib / "Textures" / "Halftone" / f"halftone_paper_{idx}.png"
+        Image.new("RGB", (32, 32), (50 + idx, 50, 50)).save(p, format="PNG")
+    (lib / "Fonts" / "Display" / "display_bold.otf").write_bytes(b"fontbytes")
+    # Loose items in root & 00_Active
+    loose_halftone = lib / "00_Active" / "halftone_grain_overlay.png"
+    Image.new("RGB", (32, 32), (80, 80, 80)).save(loose_halftone, format="PNG")
+    loose_root = lib / "00_Active" / "poster_concept.png"
+    Image.new("RGB", (32, 32), (20, 40, 80)).save(loose_root, format="PNG")
+
+    cfg = _write_cfg_with_write(tmp_path, lib, enabled=True)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+
+        # Upload suggestion scoring matches Textures/Halftone + halftone tag
+        up_sug = client.post("/api/upload/suggest", json={"filenames": ["retro_halftone_sheet.png"]}).json()
+        assert up_sug["folder"] == "Textures/Halftone"
+        assert "halftone" in up_sug["tags"]
+
+        # Organize review queue lists loose items with suggested destinations (nothing auto-moved)
+        org = client.get("/api/organize/suggestions").json()
+        by_path = {s["item"]["rel_path"]: s for s in org["suggestions"]}
+        assert "00_Active/halftone_grain_overlay.png" in by_path
+        assert by_path["00_Active/halftone_grain_overlay.png"]["suggested_folder"] == "Textures/Halftone"
+        assert (lib / "00_Active" / "halftone_grain_overlay.png").exists()
+
+        # Skip hides item from queue until reset
+        skip_id = by_path["00_Active/poster_concept.png"]["item"]["id"]
+        client.post("/api/organize/skip", json={"item_id": skip_id})
+        org_after_skip = client.get("/api/organize/suggestions").json()
+        assert all(s["item"]["id"] != skip_id for s in org_after_skip["suggestions"])
+
+        # Group dominant folder prompt: adding a 00_Active item to a pack whose 3 members live in Textures/Halftone
+        all_items = client.get("/api/items").json()["items"]
+        ht_ids = [i["id"] for i in all_items if i["rel_path"].startswith("Textures/Halftone/")]
+        loose_id = by_path["00_Active/halftone_grain_overlay.png"]["item"]["id"]
+        pack = client.post("/api/groups", json={"type": "pack", "name": "Halftone Kit"}).json()
+        client.post(f"/api/groups/{pack['id']}/items", json={"item_ids": ht_ids})
+
+        add_res = client.post(f"/api/groups/{pack['id']}/items", json={"item_ids": [loose_id]}).json()
+        assert "suggested_move" in add_res
+        assert add_res["suggested_move"]["folder"] == "Textures/Halftone"
+        assert add_res["suggested_move"]["item_ids"] == [loose_id]
+
 
 
 

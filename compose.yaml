@@ -27,3 +27,5 @@ services:
       - ./stash.toml:/config/stash.toml:ro
       # Read-only library mount(s). Replace the host path in an untracked override or local copy:
       - "${STASH_LIBRARY_PATH:-./dev-library}:/library:ro"
+      # Optional guarded write mount (must match [write].enabled = true and [write].root = "/library-write" in stash.toml):
+      # - "${STASH_WRITE_PATH:-./dev-library}:/library-write:rw"

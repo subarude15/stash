@@ -32,3 +32,9 @@ is_fixture = false
 # backup_time = "03:00"
 # backup_keep = 14
 # timezone = "America/New_York"
+
+# [write]
+# enabled = false
+# root = "/library-write"
+# max_upload_mb = 2048
+# loose_folders = ["", "00_Active"]

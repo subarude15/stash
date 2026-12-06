@@ -443,3 +443,96 @@ def scan_all(
         )
         for r in roots
     ]
+
+
+def ingest_file(
+    conn: sqlite3.Connection,
+    *,
+    root_id: int,
+    fs_root: str | Path,
+    rel_path: str,
+    cache_dir: Path,
+    workers: int = 2,
+    tags: list[str] | None = None,
+    group_id: str | None = None,
+    notes: str = "",
+) -> dict[str, Any]:
+    """Immediately index a single newly written file, apply upload metadata, and generate its preview."""
+    root_real = os.path.realpath(fs_root)
+    rel_norm = rel_path.replace("\\", "/").strip("/")
+    cur = Path(root_real)
+    for part in Path(rel_norm).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError("Cannot ingest symlink")
+    file_real = Path(os.path.realpath(cur))
+    file_real.relative_to(Path(root_real))
+    st = file_real.stat(follow_symlinks=False)
+
+    filename = file_real.name
+    ext = os.path.splitext(filename)[1].lower().lstrip(".")
+    kind, apps, title, auto_tags = _classify_initial(rel_norm, filename, ext)
+    digest = _hash_file_safe(root_real, rel_norm)
+    now = time.time()
+
+    existing = conn.execute(
+        "SELECT id FROM items WHERE root_id = ? AND rel_path = ?",
+        (root_id, rel_norm),
+    ).fetchone()
+    if existing:
+        item_id = existing["id"]
+        conn.execute(
+            """
+            UPDATE items
+            SET ext = ?, size = ?, mtime_ns = ?, hash = ?, availability = 'present', preview = 'pending', last_seen = ?
+            WHERE id = ?
+            """,
+            (ext, st.st_size, st.st_mtime_ns, digest, now, item_id),
+        )
+    else:
+        item_id = str(uuid.uuid4())
+        conn.execute(
+            """
+            INSERT INTO items(
+                id, root_id, rel_path, ext, size, mtime_ns, hash,
+                kind, title, notes, availability, preview, reconcile_hint, first_seen, last_seen
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'present', 'pending', '', ?, ?)
+            """,
+            (item_id, root_id, rel_norm, ext, st.st_size, st.st_mtime_ns, digest, kind, title, notes, now, now),
+        )
+        if apps:
+            conn.executemany(
+                "INSERT OR IGNORE INTO item_apps(item_id, app) VALUES (?, ?)",
+                [(item_id, app) for app in apps],
+            )
+
+    if notes and existing:
+        conn.execute("UPDATE items SET notes = ? WHERE id = ?", (notes, item_id))
+
+    all_tags = list(auto_tags)
+    for raw_tag in tags or []:
+        if raw_tag and raw_tag.strip():
+            all_tags.append(raw_tag.strip())
+    for tag_name in all_tags:
+        tid = db._ensure_tag(conn, tag_name)
+        if tid is not None:
+            conn.execute(
+                "INSERT OR IGNORE INTO item_tags(item_id, tag_id) VALUES (?, ?)",
+                (item_id, tid),
+            )
+
+    if group_id:
+        db.set_group_items(conn, group_id, [item_id])
+
+    db.sync_fts(conn, item_id)
+    conn.commit()
+    generate_pending_previews(
+        conn,
+        cache_dir,
+        workers=workers,
+        item_ids=[item_id],
+        path_overrides={item_id: root_real},
+    )
+    return db.get_item(conn, item_id)  # type: ignore[return-value]
+

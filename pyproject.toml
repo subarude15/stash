@@ -5,6 +5,7 @@ description = "Self-hosted, visual-first personal creative asset catalog"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
+    "python-multipart>=0.0.12",
     "uvicorn[standard]>=0.32",
     "pillow>=11.0",
     "pypdfium2>=4.30",

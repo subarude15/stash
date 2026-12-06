@@ -53,10 +53,48 @@ The container runs as a non-root UID/GID with a read-only root filesystem, dropp
 - **Restore:** Upload a `.db` backup via `POST /api/restore/db` (validated for schema/integrity before swapping and backed up automatically prior to replacement), or stop the container and replace `./data/stash.db` manually (removing any stale `-wal`/`-shm` files).
 - **Preview cache (`/data/cache`):** Purely derived WebP thumbnails — safe to omit from backups; any missing thumbnails regenerate on scan.
 
+## Guarded uploads, moves, and iOS Shortcut setup
+
+Writes are **disabled by default**. Scanning always stays read-only on `/library:ro`. To enable uploads and folder moves:
+
+1. Mount a separate read-write path in `compose.yaml` (e.g. `- "/volume1/Design:/library-write:rw"`).
+2. Add `[write]` to `stash.toml`:
+   ```toml
+   [write]
+   enabled = true
+   root = "/library-write"
+   max_upload_mb = 2048
+   loose_folders = ["", "00_Active"]
+   ```
+   Every write goes through `app/writer.py`, rejects path escapes/symlinks/excludes, auto-suffixes collisions (`file (2).ext`), writes atomically via a temp file, never deletes files, and records every op in `file_ops`.
+
+### Example iOS Shortcut (`POST /api/upload`)
+
+For automated uploads from iPhone/iPad (e.g. Share Sheet → Shortcut):
+
+1. **Receive Files** from Share Sheet (or **Select Photos / File**).
+2. **Ask for Input** (optional) for `folder` (e.g. `Textures/Halftone`) and `tags` (comma-separated, e.g. `halftone, texture`).
+3. **Get Contents of URL**:
+   - **URL:** `https://stash.punkandrally.com/api/upload`
+   - **Method:** `POST`
+   - **Headers:**
+     - `CF-Access-Client-Id`: `<your Cloudflare Access service token ID>`
+     - `CF-Access-Client-Secret`: `<your Cloudflare Access service token secret>`
+   - **Request Body:** `Form` (multipart/form-data)
+     - `files` (`File`): Shortcut Input / selected file(s)
+     - `folder` (`Text`): target relative folder (leave empty for root)
+     - `new_subfolder` (`Text`, optional): new subfolder created inside `folder`
+     - `tags` (`Text`, optional): comma-separated tags (e.g. `halftone, print`)
+     - `group` (`Text`, optional): existing collection/project/pack name or ID
+     - `note` (`Text`, optional): notes stored on the new catalog item
+
+*(Note: Cloudflare Access restricts request bodies over Tunnel to 100 MB unless chunked or on Enterprise; keep remote Shortcut uploads under 100 MB, and configure your Cloudflare Access policy to allow your Service Token.)*
+
 ## Tests
 
 ```sh
 .venv/bin/pytest -v
+cd web && npm test && npm run build
 ```
 
 ## Library audit (Phase 0)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import json
 import os
 import re
@@ -8,7 +9,7 @@ import time
 import uuid
 from typing import Any
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 ALLOWED_REVIEWS = {"unreviewed", "reviewed", "deferred"}
 ALLOWED_STATUSES = {"", "concept", "active", "finished", "abandoned"}
@@ -132,6 +133,19 @@ CREATE INDEX IF NOT EXISTS idx_items_title_nocase ON items(title COLLATE NOCASE,
 CREATE INDEX IF NOT EXISTS idx_items_size ON items(size DESC, rel_path);
 """
 
+SCHEMA_V6_SQL = """
+CREATE TABLE IF NOT EXISTS file_ops (
+    id TEXT PRIMARY KEY,
+    op TEXT NOT NULL CHECK(op IN ('upload', 'move', 'undo')),
+    src TEXT NOT NULL DEFAULT '',
+    dst TEXT NOT NULL,
+    item_id TEXT,
+    ts REAL NOT NULL,
+    undone INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_file_ops_ts ON file_ops(ts DESC);
+"""
+
 
 def connect(db_path: str | os.PathLike[str]) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
@@ -167,6 +181,8 @@ def init_db(conn: sqlite3.Connection) -> None:
             "WHERE first_seen IS NULL OR first_seen <= 0"
         )
         conn.executescript(SCHEMA_V5_SQL)
+    if ver < 6:
+        conn.executescript(SCHEMA_V6_SQL)
     if ver < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
@@ -857,5 +873,183 @@ def validate_and_restore_db(live_conn: sqlite3.Connection, src_path: str | os.Pa
         live_conn.commit()
     finally:
         src.close()
+
+
+def record_file_op(
+    conn: sqlite3.Connection,
+    *,
+    op: str,
+    src: str,
+    dst: str,
+    item_id: str | None,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    op_id = str(uuid.uuid4())
+    now = ts if ts is not None else time.time()
+    conn.execute(
+        "INSERT INTO file_ops(id, op, src, dst, item_id, ts, undone) VALUES (?, ?, ?, ?, ?, ?, 0)",
+        (op_id, op, src, dst, item_id, now),
+    )
+    conn.commit()
+    return get_file_op(conn, op_id)  # type: ignore[return-value]
+
+
+def get_file_op(conn: sqlite3.Connection, op_id: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        """
+        SELECT f.*, i.title AS item_title, i.ext AS item_ext, i.availability AS item_availability
+        FROM file_ops f
+        LEFT JOIN items i ON i.id = f.item_id
+        WHERE f.id = ?
+        """,
+        (op_id,),
+    ).fetchone()
+    if not row:
+        return None
+    d = dict(row)
+    d["undone"] = bool(d["undone"])
+    return d
+
+
+def list_file_ops(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT f.*, i.title AS item_title, i.ext AS item_ext, i.availability AS item_availability
+        FROM file_ops f
+        LEFT JOIN items i ON i.id = f.item_id
+        ORDER BY f.ts DESC, f.rowid DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["undone"] = bool(d["undone"])
+        out.append(d)
+    return out
+
+
+def mark_file_op_undone(conn: sqlite3.Connection, op_id: str) -> None:
+    conn.execute("UPDATE file_ops SET undone = 1 WHERE id = ?", (op_id,))
+    conn.commit()
+
+
+def move_item_path(
+    conn: sqlite3.Connection,
+    item_id: str,
+    new_rel_path: str,
+    new_ext: str,
+    new_mtime_ns: int,
+) -> dict[str, Any] | None:
+    cur = conn.execute(
+        """
+        UPDATE items
+        SET rel_path = ?, ext = ?, mtime_ns = ?, availability = 'present', last_seen = ?
+        WHERE id = ?
+        """,
+        (new_rel_path, new_ext, new_mtime_ns, time.time(), item_id),
+    )
+    if cur.rowcount == 0:
+        return None
+    sync_fts(conn, item_id)
+    conn.commit()
+    return get_item(conn, item_id)
+
+
+def list_folders(conn: sqlite3.Connection, root_id: int | None = None) -> list[dict[str, Any]]:
+    where = "WHERE availability != 'missing'"
+    params: list[Any] = []
+    if root_id is not None:
+        where += " AND root_id = ?"
+        params.append(root_id)
+
+    direct_counts: collections.Counter[str] = collections.Counter()
+    subtree_counts: collections.Counter[str] = collections.Counter()
+    last_seen_map: dict[str, float] = {}
+    all_folders: set[str] = {""}
+
+    for rel, fs in conn.execute(f"SELECT rel_path, first_seen FROM items {where}", params):
+        idx = rel.rfind("/")
+        folder = rel[:idx] if idx > 0 else ""
+        direct_counts[folder] += 1
+        all_folders.add(folder)
+        if folder:
+            parts = folder.split("/")
+            for k in range(1, len(parts) + 1):
+                anc = "/".join(parts[:k])
+                all_folders.add(anc)
+                subtree_counts[anc] += 1
+                if fs > last_seen_map.get(anc, 0.0):
+                    last_seen_map[anc] = fs
+        subtree_counts[""] += 1
+        if fs > last_seen_map.get("", 0.0):
+            last_seen_map[""] = fs
+
+    recent_ops_count: collections.Counter[str] = collections.Counter()
+    recent_ops_ts: dict[str, float] = {}
+    for op_row in conn.execute("SELECT dst, ts FROM file_ops WHERE op IN ('upload', 'move') AND undone = 0"):
+        dst = op_row["dst"]
+        idx = dst.rfind("/")
+        folder = dst[:idx] if idx > 0 else ""
+        all_folders.add(folder)
+        if folder:
+            parts = folder.split("/")
+            for k in range(1, len(parts) + 1):
+                all_folders.add("/".join(parts[:k]))
+        recent_ops_count[folder] += 1
+        if op_row["ts"] > recent_ops_ts.get(folder, 0.0):
+            recent_ops_ts[folder] = op_row["ts"]
+
+    folders = []
+    for path in sorted(all_folders, key=lambda p: (p.lower(), p)):
+        last_used = max(recent_ops_ts.get(path, 0.0), last_seen_map.get(path, 0.0))
+        folders.append(
+            {
+                "path": path,
+                "name": path.rsplit("/", 1)[-1] if path else "Library root",
+                "depth": path.count("/") + 1 if path else 0,
+                "item_count": direct_counts.get(path, 0),
+                "total_count": subtree_counts.get(path, 0),
+                "recent_count": recent_ops_count.get(path, 0),
+                "last_used": last_used,
+            }
+        )
+    return folders
+
+
+def get_group_dominant_folder(
+    conn: sqlite3.Connection,
+    group_id: str,
+    *,
+    exclude_item_ids: set[str] | None = None,
+) -> dict[str, Any] | None:
+    rows = conn.execute(
+        """
+        SELECT i.id, i.rel_path
+        FROM group_items gi
+        JOIN items i ON i.id = gi.item_id
+        WHERE gi.group_id = ? AND i.availability = 'present'
+        """,
+        (group_id,),
+    ).fetchall()
+    excl = exclude_item_ids or set()
+    members = [r for r in rows if r["id"] not in excl]
+    if not members:
+        return None
+    counts: collections.Counter[str] = collections.Counter()
+    for r in members:
+        rel = r["rel_path"]
+        idx = rel.rfind("/")
+        folder = rel[:idx] if idx > 0 else ""
+        counts[folder] += 1
+    top_folder, top_cnt = counts.most_common(1)[0]
+    total = len(members)
+    if top_cnt <= total / 2:
+        return None
+    if top_cnt < 2 and (total != 1 or not top_folder):
+        return None
+    return {"folder": top_folder, "count": top_cnt, "total": total}
+
 
 

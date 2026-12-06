@@ -19,13 +19,13 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.background import BackgroundTask
 
-from . import db
+from . import db, scanner, suggestions, writer
 from .previews import list_zip_members, thumb_paths
 from .scanner import DEFAULT_EXCLUDES, scan_all
 
@@ -87,6 +87,23 @@ def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
     _parse_hhmm(rescan_time)
     _parse_hhmm(backup_time)
     ZoneInfo(timezone)
+    write_raw = raw.get("write") or {}
+    write_root_raw = str(write_raw.get("root", "/library-write")).strip() or "/library-write"
+    write_root = Path(write_root_raw)
+    if not write_root.is_absolute():
+        write_root = (base / write_root).resolve()
+    max_upload_mb = max(1, int(write_raw.get("max_upload_mb", 2048)))
+    loose_raw = write_raw.get("loose_folders", ["", "00_Active"])
+    loose_folders: list[str] = []
+    for lf in loose_raw:
+        norm = str(lf).strip().replace("\\", "/").strip("/")
+        if norm == ".":
+            norm = ""
+        if norm not in loose_folders:
+            loose_folders.append(norm)
+    write_target_root = str(write_raw.get("target_root", "")).strip()
+    puid_raw = write_raw.get("puid")
+    pgid_raw = write_raw.get("pgid")
     return {
         "data_dir": data_dir,
         "cache_dir": cache_dir,
@@ -103,6 +120,16 @@ def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
             "backup_time": backup_time,
             "backup_keep": backup_keep,
             "timezone": timezone,
+        },
+        "write": {
+            "enabled": bool(write_raw.get("enabled", False)),
+            "root": write_root,
+            "max_upload_mb": max_upload_mb,
+            "max_upload_bytes": max_upload_mb * 1024 * 1024,
+            "loose_folders": loose_folders,
+            "target_root": write_target_root,
+            "puid": int(puid_raw) if puid_raw is not None else None,
+            "pgid": int(pgid_raw) if pgid_raw is not None else None,
         },
     }
 
@@ -223,6 +250,21 @@ class ReconcileRequest(BaseModel):
     target_id: str | None = None
 
 
+class UploadSuggestRequest(BaseModel):
+    filenames: list[str] = Field(default_factory=list, max_length=200)
+
+
+class MoveItemsRequest(BaseModel):
+    item_ids: list[str] = Field(min_length=1, max_length=500)
+    folder: str = ""
+    new_subfolder: str = ""
+
+
+class OrganizeSkipRequest(BaseModel):
+    item_id: str | None = None
+    reset: bool = False
+
+
 def _resolve_item_file(conn: Any, item_id: str) -> tuple[Path, str]:
     row = conn.execute(
         """
@@ -266,7 +308,29 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
     state = {"scanning": False}
     conn = db.connect(cfg["db_path"])
     db.init_db(conn)
-    db.sync_roots(conn, cfg["roots"])
+    root_ids_by_name = db.sync_roots(conn, cfg["roots"])
+
+    def _pick_write_root_id() -> int | None:
+        target_name = cfg["write"]["target_root"]
+        if target_name and target_name in root_ids_by_name:
+            return root_ids_by_name[target_name]
+        w_path = cfg["write"]["root"]
+        w_real = os.path.realpath(w_path) if w_path.exists() else str(w_path)
+        for r in cfg["roots"]:
+            if os.path.realpath(r["path"]) == w_real:
+                return root_ids_by_name.get(r["name"])
+        if cfg["roots"]:
+            return root_ids_by_name.get(cfg["roots"][0]["name"])
+        return None
+
+    write_root_id = _pick_write_root_id()
+
+    def _require_write() -> int:
+        if not cfg["write"]["enabled"]:
+            raise HTTPException(status_code=403, detail="Library writes are disabled")
+        if write_root_id is None:
+            raise HTTPException(status_code=400, detail="No target library root configured for writes")
+        return write_root_id
 
     def run_scan_sync(confirm_missing_root_id: int | None = None, retry_failed: bool = False) -> list[dict[str, Any]]:
         if not scan_lock.acquire(blocking=False):
@@ -553,7 +617,11 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
     @app.get("/api/state")
     def get_state() -> dict[str, Any]:
         with db_lock:
-            return db.get_state(conn, state["scanning"])
+            st = db.get_state(conn, state["scanning"])
+        st["write_enabled"] = cfg["write"]["enabled"]
+        st["loose_folders"] = cfg["write"]["loose_folders"]
+        st["max_upload_mb"] = cfg["write"]["max_upload_mb"]
+        return st
 
     @app.post("/api/scan", status_code=202)
     def trigger_scan(retry_failed: bool = False) -> dict[str, Any]:
@@ -766,9 +834,27 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
     @app.post("/api/groups/{group_id}/items")
     def add_group_items(group_id: str, payload: GroupItemsRequest) -> dict[str, Any]:
         with db_lock:
+            dom = (
+                db.get_group_dominant_folder(conn, group_id, exclude_item_ids=set(payload.item_ids))
+                if cfg["write"]["enabled"]
+                else None
+            )
             group = db.set_group_items(conn, group_id, payload.item_ids, role=payload.role)
+            mismatch_ids: list[str] = []
+            if group and dom is not None:
+                added_items = db._fetch_by_ids(conn, payload.item_ids)
+                for it in added_items:
+                    if it["availability"] == "present" and suggestions.parent_folder(it["rel_path"]) != dom["folder"]:
+                        mismatch_ids.append(it["id"])
         if not group:
             raise HTTPException(status_code=404, detail="Group not found")
+        if dom is not None and mismatch_ids:
+            group["suggested_move"] = {
+                "folder": dom["folder"],
+                "count": dom["count"],
+                "total": dom["total"],
+                "item_ids": mismatch_ids,
+            }
         return group
 
     @app.post("/api/groups/{group_id}/remove")
@@ -778,6 +864,242 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
         if not group:
             raise HTTPException(status_code=404, detail="Group not found")
         return group
+
+    @app.get("/api/folders")
+    def list_folders_route() -> dict[str, Any]:
+        _require_write()
+        with db_lock:
+            folders = db.list_folders(conn, root_id=write_root_id)
+        return {"write_enabled": True, "folders": folders}
+
+    @app.post("/api/upload/suggest")
+    def upload_suggest(payload: UploadSuggestRequest) -> dict[str, Any]:
+        _require_write()
+        with db_lock:
+            return suggestions.suggest_upload_batch(conn, payload.filenames, cfg["write"]["loose_folders"])
+
+    @app.post("/api/upload", status_code=201)
+    async def upload_files(
+        files: list[UploadFile] = File(...),
+        folder: str = Form(""),
+        new_subfolder: str = Form(""),
+        tags: list[str] = Form(default=[]),
+        group_id: str = Form(""),
+        group: str = Form(""),
+        note: str = Form(""),
+    ) -> dict[str, Any]:
+        target_root_id = _require_write()
+        if not files:
+            raise HTTPException(status_code=400, detail="No files provided")
+
+        try:
+            writer.resolve_target_folder(folder, new_subfolder, excludes=cfg["exclude"])
+            for uf in files:
+                fname = writer.sanitize_filename(uf.filename or "")
+                if writer._is_excluded(fname, cfg["exclude"]):
+                    raise writer.UnsafePathError(f"Filename matches excluded pattern: {fname}")
+        except writer.WriterError as exc:
+            for uf in files:
+                await uf.close()
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+        flat_tags = [t.strip() for raw_t in tags for t in raw_t.split(",") if t.strip()]
+        resolved_group_id: str | None = None
+        group_ref = (group_id or group).strip()
+        if group_ref:
+            with db_lock:
+                gr = conn.execute(
+                    "SELECT id FROM groups WHERE id = ? OR LOWER(name) = LOWER(?) LIMIT 1",
+                    (group_ref, group_ref),
+                ).fetchone()
+            if gr:
+                resolved_group_id = gr["id"]
+
+        created_items: list[dict[str, Any]] = []
+        created_ops: list[dict[str, Any]] = []
+
+        async def _iter_chunks(uf: UploadFile):
+            while True:
+                chunk = await uf.read(1024 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+
+        for uf in files:
+            try:
+                final_rel, _size, _mtime_ns = await writer.stream_upload_file(
+                    cfg["write"]["root"],
+                    folder,
+                    uf.filename or "",
+                    _iter_chunks(uf),
+                    excludes=cfg["exclude"],
+                    max_bytes=cfg["write"]["max_upload_bytes"],
+                    new_subfolder=new_subfolder,
+                    uid=cfg["write"]["puid"],
+                    gid=cfg["write"]["pgid"],
+                )
+            except writer.WriterError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            finally:
+                await uf.close()
+
+            with db_lock:
+                item = scanner.ingest_file(
+                    conn,
+                    root_id=target_root_id,
+                    fs_root=cfg["write"]["root"],
+                    rel_path=final_rel,
+                    cache_dir=cfg["cache_dir"],
+                    workers=cfg["preview_workers"],
+                    tags=flat_tags,
+                    group_id=resolved_group_id,
+                    notes=note,
+                )
+                op = db.record_file_op(conn, op="upload", src="", dst=final_rel, item_id=item["id"])
+            created_items.append(item)
+            created_ops.append(op)
+
+        return {"items": created_items, "ops": created_ops}
+
+    @app.post("/api/items/move")
+    def move_items_route(payload: MoveItemsRequest) -> dict[str, Any]:
+        target_root_id = _require_write()
+        try:
+            writer.resolve_target_folder(payload.folder, payload.new_subfolder, excludes=cfg["exclude"])
+        except writer.WriterError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+        with db_lock:
+            existing = db._fetch_by_ids(conn, payload.item_ids)
+        if not existing:
+            raise HTTPException(status_code=404, detail="No matching items")
+        by_id = {it["id"]: it for it in existing}
+        for iid in payload.item_ids:
+            it = by_id.get(iid)
+            if not it:
+                raise HTTPException(status_code=404, detail=f"Item not found: {iid}")
+            if it["root_id"] != target_root_id:
+                raise HTTPException(status_code=403, detail="Item belongs to a read-only root")
+            if it["availability"] != "present":
+                raise HTTPException(status_code=409, detail="Only present items can be moved")
+
+        moved_items: list[dict[str, Any]] = []
+        moved_ops: list[dict[str, Any]] = []
+        moved_ids: set[str] = set()
+
+        for iid in payload.item_ids:
+            it = by_id[iid]
+            old_rel = it["rel_path"]
+            try:
+                new_rel, mtime_ns, changed = writer.move_file(
+                    cfg["write"]["root"],
+                    old_rel,
+                    payload.folder,
+                    excludes=cfg["exclude"],
+                    new_subfolder=payload.new_subfolder,
+                    uid=cfg["write"]["puid"],
+                    gid=cfg["write"]["pgid"],
+                )
+            except writer.WriterError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+            with db_lock:
+                if changed:
+                    new_ext = Path(new_rel).suffix.lower().lstrip(".")
+                    updated = db.move_item_path(conn, iid, new_rel, new_ext, mtime_ns)
+                    op = db.record_file_op(conn, op="move", src=old_rel, dst=new_rel, item_id=iid)
+                    moved_ops.append(op)
+                    moved_ids.add(iid)
+                    if updated:
+                        moved_items.append(updated)
+                else:
+                    moved_items.append(it)
+
+        if moved_ids:
+            with db_lock:
+                skipped = [x for x in (db.get_meta(conn, "organize_skipped") or []) if x not in moved_ids]
+                db.set_meta(conn, "organize_skipped", skipped)
+
+        return {"items": moved_items, "ops": moved_ops}
+
+    @app.get("/api/organize/suggestions")
+    def organize_suggestions(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
+        _require_write()
+        with db_lock:
+            skipped = set(db.get_meta(conn, "organize_skipped") or [])
+            sugs = suggestions.list_organize_suggestions(
+                conn,
+                cfg["write"]["loose_folders"],
+                skipped_ids=skipped,
+                hydrate_items_fn=db._hydrate_items,
+                limit=limit,
+            )
+        return {
+            "loose_folders": cfg["write"]["loose_folders"],
+            "suggestions": sugs,
+            "skipped_count": len(skipped),
+        }
+
+    @app.post("/api/organize/skip")
+    def organize_skip(payload: OrganizeSkipRequest) -> dict[str, Any]:
+        _require_write()
+        with db_lock:
+            if payload.reset:
+                db.set_meta(conn, "organize_skipped", [])
+                return {"skipped_count": 0}
+            cur = list(db.get_meta(conn, "organize_skipped") or [])
+            if payload.item_id and payload.item_id not in cur:
+                cur.append(payload.item_id)
+                db.set_meta(conn, "organize_skipped", cur)
+            return {"skipped_count": len(cur)}
+
+    @app.get("/api/file-ops")
+    def get_file_ops(limit: int = Query(50, ge=1, le=200)) -> dict[str, Any]:
+        _require_write()
+        with db_lock:
+            ops = db.list_file_ops(conn, limit=limit)
+        return {"ops": ops}
+
+    @app.post("/api/file-ops/{op_id}/undo")
+    def undo_file_op(op_id: str) -> dict[str, Any]:
+        _require_write()
+        with db_lock:
+            op = db.get_file_op(conn, op_id)
+        if not op:
+            raise HTTPException(status_code=404, detail="Operation not found")
+        if op["op"] != "move":
+            raise HTTPException(status_code=400, detail="Only move operations can be undone (files are never deleted)")
+        if op["undone"]:
+            raise HTTPException(status_code=409, detail="Operation has already been undone")
+
+        try:
+            restored_rel, mtime_ns, _changed = writer.move_file(
+                cfg["write"]["root"],
+                op["dst"],
+                "",
+                excludes=cfg["exclude"],
+                exact_dst_rel=op["src"],
+                uid=cfg["write"]["puid"],
+                gid=cfg["write"]["pgid"],
+            )
+        except writer.WriterError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+        with db_lock:
+            updated_item = None
+            if op["item_id"]:
+                new_ext = Path(restored_rel).suffix.lower().lstrip(".")
+                updated_item = db.move_item_path(conn, op["item_id"], restored_rel, new_ext, mtime_ns)
+            db.mark_file_op_undone(conn, op_id)
+            undo_op = db.record_file_op(
+                conn,
+                op="undo",
+                src=op["dst"],
+                dst=restored_rel,
+                item_id=op["item_id"],
+            )
+            orig_op = db.get_file_op(conn, op_id)
+        return {"status": "undone", "op": orig_op, "undo_op": undo_op, "item": updated_item}
 
     @app.get("/api/items/{item_id}/thumb/{size}")
     def get_thumb(item_id: str, size: str) -> FileResponse:
