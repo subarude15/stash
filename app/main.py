@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import logging
 import mimetypes
 import os
 import shutil
@@ -289,6 +290,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
     def run_scheduled_scan() -> list[dict[str, Any]]:
         now = time.time()
         if state["scanning"] or not scan_lock.acquire(blocking=False):
+            logging.info("Scheduled rescan skipped: scan already in progress")
             with db_lock:
                 prev = db.get_meta(conn, "last_scheduled_scan") or {}
                 db.set_meta(
@@ -307,6 +309,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
         started = time.time()
         results: list[dict[str, Any]] = []
         status = "ok"
+        logging.info("Starting scheduled rescan")
         try:
             results = scan_all(
                 scan_conn,
@@ -319,6 +322,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 status = next((str(r.get("status")) for r in results if r.get("status") != "ok"), "error")
             return results
         except Exception:
+            logging.exception("Scheduled rescan failed")
             status = "error"
             return []
         finally:
@@ -330,6 +334,13 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 "changed": sum(int(r.get("updated", 0)) for r in results),
                 "removed": sum(int(r.get("missing", 0)) for r in results),
             }
+            logging.info(
+                "Finished scheduled rescan: status=%s added=%d changed=%d removed=%d",
+                status,
+                counts["added"],
+                counts["changed"],
+                counts["removed"],
+            )
             with db_lock:
                 db.set_meta(
                     conn,
@@ -489,6 +500,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 if not targets:
                     return
                 target, job_kind = min(targets, key=lambda t: t[0])
+                logging.info("Next %s at %s", job_kind, target.isoformat())
                 delay = max(1.0, (target - now_local).total_seconds())
                 try:
                     await asyncio.sleep(min(delay, 3600.0))
@@ -499,16 +511,18 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                     continue
                 if job_kind == "backup" and last_backup_day != cur_local.date():
                     last_backup_day = cur_local.date()
+                    logging.info("Starting scheduled backup")
                     try:
-                        await asyncio.to_thread(run_backup_sync)
+                        res = await asyncio.to_thread(run_backup_sync)
+                        logging.info("Finished scheduled backup: file=%s size=%d", res["name"], res["size"])
                     except Exception:
-                        pass
+                        logging.exception("Scheduled backup failed")
                 elif job_kind == "rescan" and last_rescan_day != cur_local.date():
                     last_rescan_day = cur_local.date()
                     try:
                         await asyncio.to_thread(run_scheduled_scan)
                     except Exception:
-                        pass
+                        logging.exception("Scheduled rescan task failed")
 
         sched = cfg["schedule"]
         sched_task = (
@@ -567,18 +581,21 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
         app_filter: str = Query("", alias="app"),
         tag: str = "",
         ext: str = "",
+        types: list[str] = Query(default=[]),
+        recent_days: int | None = Query(None, ge=1, le=3650),
         review: str = "",
         favorite: bool | None = None,
         availability: str = "",
         root_id: int | None = None,
         group_id: str = "",
         duplicates: bool = False,
-        sort: str = "recent",
+        sort: str = "newest",
         limit: int = Query(120, ge=1, le=500),
         offset: int = Query(0, ge=0),
     ) -> dict[str, Any]:
+        flat_types = [t.strip().lower() for raw_t in types for t in raw_t.split(",") if t.strip()]
         with db_lock:
-            items, total = db.list_items(
+            items, total, buckets = db.list_items(
                 conn,
                 view=view,
                 q=q,
@@ -586,6 +603,8 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 app=app_filter,
                 tag=tag,
                 ext=ext,
+                types=flat_types or None,
+                recent_days=recent_days,
                 review=review,
                 favorite=favorite,
                 availability=availability,
@@ -596,7 +615,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 limit=limit,
                 offset=offset,
             )
-        return {"items": items, "total": total}
+        return {"items": items, "total": total, "buckets": buckets}
 
     @app.get("/api/items/{item_id}")
     def get_item(item_id: str) -> dict[str, Any]:
@@ -809,6 +828,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
 
 def main() -> None:
     import uvicorn
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     uvicorn.run(
         create_app(),
         host=os.environ.get("STASH_HOST", "127.0.0.1"),

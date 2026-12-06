@@ -8,7 +8,7 @@ import time
 import uuid
 from typing import Any
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 ALLOWED_REVIEWS = {"unreviewed", "reviewed", "deferred"}
 ALLOWED_STATUSES = {"", "concept", "active", "finished", "abandoned"}
@@ -18,6 +18,19 @@ ALLOWED_KINDS = {
 }
 ALLOWED_GROUP_TYPES = {"collection", "project", "pack"}
 ALLOWED_ROLES = {"", "source", "reference", "export", "mockup", "print-ready"}
+
+TYPE_BUCKETS: list[tuple[str, str, tuple[str, ...]]] = [
+    ("brushes", "Brushes", ("abr", "brushset", "brush", "tpl")),
+    ("affinity", "Affinity", ("af", "afdesign", "afphoto")),
+    ("procreate", "Procreate", ("procreate", "brushset")),
+    ("illustrator", "Illustrator", ("ai", "eps")),
+    ("photoshop", "Photoshop", ("psd", "psdt")),
+    ("images", "Images", ("png", "jpg", "jpeg", "tif", "tiff", "webp")),
+    ("pdf", "PDF", ("pdf",)),
+    ("fonts", "Fonts", ("otf", "ttf")),
+]
+BUCKET_EXTS: dict[str, tuple[str, ...]] = {bid: exts for bid, _lbl, exts in TYPE_BUCKETS}
+NAMED_BUCKET_EXTS: tuple[str, ...] = tuple(sorted({ext for _bid, _lbl, exts in TYPE_BUCKETS for ext in exts}))
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS roots (
@@ -111,6 +124,14 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 """
 
+SCHEMA_V5_SQL = """
+CREATE INDEX IF NOT EXISTS idx_items_ext ON items(ext);
+CREATE INDEX IF NOT EXISTS idx_items_first_seen ON items(first_seen DESC, mtime_ns DESC);
+CREATE INDEX IF NOT EXISTS idx_items_favorite ON items(favorite, first_seen DESC);
+CREATE INDEX IF NOT EXISTS idx_items_title_nocase ON items(title COLLATE NOCASE, rel_path);
+CREATE INDEX IF NOT EXISTS idx_items_size ON items(size DESC, rel_path);
+"""
+
 
 def connect(db_path: str | os.PathLike[str]) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
@@ -135,6 +156,17 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_hash ON items(hash)")
     if ver < 4:
         conn.executescript(SCHEMA_V4_SQL)
+    if ver < 5:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(items)")}
+        if "favorite" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0")
+        if "first_seen" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN first_seen REAL")
+        conn.execute(
+            "UPDATE items SET first_seen = COALESCE(NULLIF(mtime_ns, 0) / 1000000000.0, strftime('%s', 'now')) "
+            "WHERE first_seen IS NULL OR first_seen <= 0"
+        )
+        conn.executescript(SCHEMA_V5_SQL)
     if ver < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
@@ -302,6 +334,23 @@ def get_item(conn: sqlite3.Connection, item_id: str) -> dict[str, Any] | None:
     return items[0] if items else None
 
 
+def _bucket_counts(
+    conn: sqlite3.Connection,
+    joins: str,
+    where_sql: str,
+    params: list[Any],
+) -> list[dict[str, Any]]:
+    ext_counts: dict[str, int] = {}
+    for row in conn.execute(f"SELECT i.ext, COUNT(*) AS c FROM items i {joins} {where_sql} GROUP BY i.ext", params):
+        ext_counts[row[0]] = int(row[1])
+    out: list[dict[str, Any]] = []
+    for bid, label, exts in TYPE_BUCKETS:
+        out.append({"id": bid, "label": label, "count": sum(ext_counts.get(e, 0) for e in exts)})
+    other_cnt = sum(c for e, c in ext_counts.items() if e not in NAMED_BUCKET_EXTS)
+    out.append({"id": "other", "label": "Other", "count": other_cnt})
+    return out
+
+
 def list_items(
     conn: sqlite3.Connection,
     *,
@@ -311,24 +360,25 @@ def list_items(
     app: str = "",
     tag: str = "",
     ext: str = "",
+    types: list[str] | None = None,
+    recent_days: int | None = None,
     review: str = "",
     favorite: bool | None = None,
     availability: str = "",
     root_id: int | None = None,
     group_id: str = "",
     duplicates: bool = False,
-    sort: str = "recent",
+    sort: str = "newest",
     limit: int = 120,
     offset: int = 0,
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
     where: list[str] = []
     params: list[Any] = []
     joins = "JOIN roots r ON r.id = i.root_id"
 
     fts = _fts_query(q)
     if fts:
-        joins += " JOIN items_fts f ON f.rowid = i.rowid"
-        where.append("items_fts MATCH ?")
+        where.append("i.rowid IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)")
         params.append(fts)
 
     if view == "inbox":
@@ -341,9 +391,6 @@ def list_items(
     if kind:
         where.append("i.kind = ?")
         params.append(kind)
-    if ext:
-        where.append("i.ext = ?")
-        params.append(ext.lower().lstrip("."))
     if review:
         where.append("i.review = ?")
         params.append(review)
@@ -356,6 +403,9 @@ def list_items(
     if root_id is not None:
         where.append("i.root_id = ?")
         params.append(root_id)
+    if recent_days is not None and recent_days > 0:
+        where.append("i.first_seen >= ?")
+        params.append(time.time() - recent_days * 86400)
     if group_id:
         where.append("EXISTS (SELECT 1 FROM group_items gi WHERE gi.item_id = i.id AND gi.group_id = ?)")
         params.append(group_id)
@@ -374,29 +424,70 @@ def list_items(
         )
         params.append(tag.strip())
 
+    # Compute per-bucket counts against the current search + non-type filters so chips stay accurate.
+    base_where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+    buckets = _bucket_counts(conn, joins, base_where_sql, params)
+
+    if ext:
+        where.append("i.ext = ?")
+        params.append(ext.lower().lstrip("."))
+
+    if types:
+        norm = [t.strip().lower() for t in types if t.strip()]
+        named_exts = sorted({e for t in norm if t in BUCKET_EXTS for e in BUCKET_EXTS[t]})
+        want_other = "other" in norm
+        named_ph = ",".join("?" * len(named_exts))
+        other_ph = ",".join("?" * len(NAMED_BUCKET_EXTS))
+        if named_exts and want_other:
+            where.append(f"(i.ext IN ({named_ph}) OR i.ext NOT IN ({other_ph}))")
+            params.extend(named_exts)
+            params.extend(NAMED_BUCKET_EXTS)
+        elif named_exts:
+            where.append(f"i.ext IN ({named_ph})")
+            params.extend(named_exts)
+        elif want_other:
+            where.append(f"i.ext NOT IN ({other_ph})")
+            params.extend(NAMED_BUCKET_EXTS)
+
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
     total = conn.execute(f"SELECT COUNT(*) FROM items i {joins} {where_sql}", params).fetchone()[0]
 
-    order = (
-        "i.hash ASC, i.rel_path ASC"
-        if duplicates
-        else {
-            "recent": "i.mtime_ns DESC, i.rel_path ASC",
-            "name": "i.title COLLATE NOCASE ASC, i.rel_path ASC",
-            "size": "i.size DESC, i.rel_path ASC",
-        }.get(sort, "i.mtime_ns DESC, i.rel_path ASC")
-    )
-
-    rows = conn.execute(
-        f"""
-        SELECT i.*, r.name AS root_name, r.display_path AS root_display_path, r.is_fixture AS is_fixture
-        FROM items i {joins} {where_sql}
-        ORDER BY {order}
-        LIMIT ? OFFSET ?
-        """,
-        [*params, limit, offset],
-    ).fetchall()
-    return _hydrate_items(conn, rows), total
+    newest_order = "i.first_seen DESC, i.mtime_ns DESC, i.rel_path ASC"
+    if fts and sort == "relevance" and not duplicates:
+        rest_sql = (" AND " + " AND ".join(where[1:])) if len(where) > 1 else ""
+        rows = conn.execute(
+            f"""
+            SELECT i.*, r.name AS root_name, r.display_path AS root_display_path, r.is_fixture AS is_fixture
+            FROM items_fts f
+            CROSS JOIN items i ON i.rowid = f.rowid
+            JOIN roots r ON r.id = i.root_id
+            WHERE items_fts MATCH ?{rest_sql}
+            ORDER BY bm25(items_fts) ASC, i.first_seen DESC, i.rel_path ASC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ).fetchall()
+    else:
+        order = (
+            "i.hash ASC, i.rel_path ASC"
+            if duplicates
+            else {
+                "newest": newest_order,
+                "recent": newest_order,
+                "name": "i.title COLLATE NOCASE ASC, i.rel_path ASC",
+                "size": "i.size DESC, i.rel_path ASC",
+            }.get(sort, newest_order)
+        )
+        rows = conn.execute(
+            f"""
+            SELECT i.*, r.name AS root_name, r.display_path AS root_display_path, r.is_fixture AS is_fixture
+            FROM items i {joins} {where_sql}
+            ORDER BY {order}
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ).fetchall()
+    return _hydrate_items(conn, rows), total, buckets
 
 
 def _ensure_tag(conn: sqlite3.Connection, name: str) -> int | None:
@@ -518,13 +609,14 @@ def get_state(conn: sqlite3.Connection, scanning: bool) -> dict[str, Any]:
         )
     ]
     exts = [r[0] for r in conn.execute("SELECT DISTINCT ext FROM items WHERE ext != '' ORDER BY ext")]
+    buckets = _bucket_counts(conn, "", "", [])
     groups = list_groups(conn)
     sched = get_meta(conn, "last_scheduled_scan") or {}
     return {
         "scanning": scanning,
         "roots": roots,
         "counts": counts,
-        "facets": {"kinds": kinds, "apps": apps, "tags": tags, "exts": exts},
+        "facets": {"kinds": kinds, "apps": apps, "tags": tags, "exts": exts, "buckets": buckets},
         "groups": groups,
         "last_scheduled_scan_started": sched.get("started"),
         "last_scheduled_scan_finished": sched.get("finished"),

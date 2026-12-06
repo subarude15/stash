@@ -769,6 +769,128 @@ path = "{lib.as_posix()}"
         assert all(b["integrity_ok"] is True for b in listed2["backups"])
 
 
+def test_bucket_filters_recent_sorts_and_v4_to_v5_migration(tmp_path: Path) -> None:
+    import sqlite3
+    import time
+    from app import db as db_mod
+
+    # 1. Verify safe v4 -> v5 migration on a populated DB (including backfilling missing/zero first_seen from mtime)
+    mig_path = tmp_path / "v4_legacy.db"
+    raw = sqlite3.connect(str(mig_path))
+    raw.executescript(
+        """
+        CREATE TABLE roots (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, path TEXT NOT NULL, display_path TEXT NOT NULL, is_fixture INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'ok', scan_started REAL, scan_finished REAL, scan_error TEXT);
+        CREATE TABLE items (id TEXT PRIMARY KEY, root_id INTEGER NOT NULL, rel_path TEXT NOT NULL, ext TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, hash TEXT, kind TEXT NOT NULL, title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', review TEXT NOT NULL DEFAULT 'unreviewed', availability TEXT NOT NULL DEFAULT 'present', preview TEXT NOT NULL DEFAULT 'pending', preview_w INTEGER, preview_h INTEGER, reconcile_hint TEXT NOT NULL DEFAULT '', first_seen REAL, last_seen REAL NOT NULL, UNIQUE(root_id, rel_path));
+        CREATE TABLE item_apps (item_id TEXT NOT NULL, app TEXT NOT NULL, PRIMARY KEY(item_id, app));
+        CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL COLLATE NOCASE);
+        CREATE TABLE item_tags (item_id TEXT NOT NULL, tag_id INTEGER NOT NULL, PRIMARY KEY(item_id, tag_id));
+        CREATE VIRTUAL TABLE items_fts USING fts5(title, path, notes, tags);
+        CREATE TABLE groups (id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', cover_item_id TEXT, created REAL NOT NULL);
+        CREATE TABLE group_items (group_id TEXT NOT NULL, item_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT '', PRIMARY KEY(group_id, item_id));
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        PRAGMA user_version = 4;
+        """
+    )
+    raw.execute("INSERT INTO roots(id, name, path, display_path) VALUES (1, 'L', '/tmp/L', 'L')")
+    ts_old_ns = int((time.time() - 40 * 86400) * 1e9)
+    raw.execute(
+        "INSERT INTO items(id, root_id, rel_path, ext, size, mtime_ns, kind, title, first_seen, last_seen) "
+        "VALUES ('i1', 1, 'a.psd', 'psd', 500, ?, 'source', 'Old PSD', NULL, 100.0)",
+        (ts_old_ns,),
+    )
+    raw.commit()
+    raw.close()
+
+    migrated = db_mod.connect(mig_path)
+    db_mod.init_db(migrated)
+    assert migrated.execute("PRAGMA user_version").fetchone()[0] == 5
+    cols = {r[1] for r in migrated.execute("PRAGMA table_info(items)")}
+    assert {"favorite", "first_seen"} <= cols
+    row = migrated.execute("SELECT favorite, first_seen FROM items WHERE id = 'i1'").fetchone()
+    assert row["favorite"] == 0
+    assert abs(row["first_seen"] - ts_old_ns / 1e9) < 2.0
+    idxs = {r[1] for r in migrated.execute("PRAGMA index_list(items)")}
+    assert {"idx_items_ext", "idx_items_first_seen", "idx_items_favorite", "idx_items_title_nocase"} <= idxs
+    migrated.close()
+
+    # 2. Seed catalog items across buckets and ages, test API buckets, counts, Recent, sort orders, and query plans
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for fname in ("pack.brushset", "crest.afdesign", "doc.ai", "poster.psd", "grain.png", "guide.pdf", "sans.otf", "notes.txt"):
+        (lib / fname).write_bytes(b"synthetic")
+    cfg = _write_cfg(tmp_path, lib)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+
+        # Adjust first_seen & sizes & titles deterministically to test Recent 7/30/90 and sort orders
+        now = time.time()
+        c = db_mod.connect(app.state.cfg["db_path"])
+        c.execute("UPDATE items SET first_seen = ?, size = 100 WHERE rel_path = 'pack.brushset'", (now - 2 * 86400,))
+        c.execute("UPDATE items SET first_seen = ?, size = 900 WHERE rel_path = 'crest.afdesign'", (now - 15 * 86400,))
+        c.execute("UPDATE items SET first_seen = ?, size = 500 WHERE rel_path = 'poster.psd'", (now - 60 * 86400,))
+        c.execute("UPDATE items SET first_seen = ?, size = 300 WHERE rel_path = 'grain.png'", (now - 120 * 86400,))
+        c.execute("UPDATE items SET title = 'Zebra Guide' WHERE rel_path = 'guide.pdf'")
+        c.execute("UPDATE items SET title = 'Alpha Brush' WHERE rel_path = 'pack.brushset'")
+        c.commit()
+
+        # Confirm indexes are picked up by SQLite planner
+        plan_ext = " ".join(str(r[3]) for r in c.execute("EXPLAIN QUERY PLAN SELECT * FROM items WHERE ext = 'psd'"))
+        plan_fav = " ".join(str(r[3]) for r in c.execute("EXPLAIN QUERY PLAN SELECT * FROM items WHERE favorite = 1 ORDER BY first_seen DESC"))
+        plan_name = " ".join(str(r[3]) for r in c.execute("EXPLAIN QUERY PLAN SELECT * FROM items ORDER BY title COLLATE NOCASE ASC, rel_path ASC LIMIT 50"))
+        plan_rec = " ".join(str(r[3]) for r in c.execute("EXPLAIN QUERY PLAN SELECT * FROM items WHERE first_seen >= ? ORDER BY first_seen DESC", (now - 86400,)))
+        assert "idx_items_ext" in plan_ext
+        assert "idx_items_favorite" in plan_fav
+        assert "idx_items_title_nocase" in plan_name
+        assert "idx_items_first_seen" in plan_rec
+        c.close()
+
+        # Sync FTS after manual title edit
+        c2 = db_mod.connect(app.state.cfg["db_path"])
+        for r in c2.execute("SELECT id FROM items"):
+            db_mod.sync_fts(c2, r["id"])
+        c2.commit()
+        c2.close()
+
+        # Bucket counts & multi-select (brushes + affinity -> pack.brushset + crest.afdesign)
+        all_res = client.get("/api/items").json()
+        buckets = {b["id"]: b["count"] for b in all_res["buckets"]}
+        assert buckets["brushes"] == 1
+        assert buckets["procreate"] == 1  # .brushset appears in both Brushes and Procreate
+        assert buckets["affinity"] == 1
+        assert buckets["other"] == 1
+
+        multi = client.get("/api/items?types=brushes&types=affinity").json()
+        assert {i["rel_path"] for i in multi["items"]} == {"pack.brushset", "crest.afdesign"}
+        assert dict((b["id"], b["count"]) for b in multi["buckets"])["photoshop"] == 1
+
+        # Contextual bucket counts update with search `q`
+        q_res = client.get("/api/items?q=zebra").json()
+        assert q_res["total"] == 1
+        q_buckets = {b["id"]: b["count"] for b in q_res["buckets"]}
+        assert q_buckets["pdf"] == 1
+        assert q_buckets["brushes"] == 0
+
+        # Recent filter: 7d, 30d, 90d
+        r7 = {i["rel_path"] for i in client.get("/api/items?recent_days=7").json()["items"]}
+        r30 = {i["rel_path"] for i in client.get("/api/items?recent_days=30").json()["items"]}
+        r90 = {i["rel_path"] for i in client.get("/api/items?recent_days=90").json()["items"]}
+        assert "pack.brushset" in r7 and "crest.afdesign" not in r7
+        assert "crest.afdesign" in r30 and "poster.psd" not in r30
+        assert "poster.psd" in r90 and "grain.png" not in r90
+
+        # Sort orders: name, size, newest, relevance
+        by_name = [i["title"] for i in client.get("/api/items?sort=name").json()["items"]]
+        assert by_name[0] == "Alpha Brush" and by_name[-1] == "Zebra Guide"
+        by_size = [i["rel_path"] for i in client.get("/api/items?sort=size").json()["items"]]
+        assert by_size[0] == "crest.afdesign"
+        by_newest = [i["rel_path"] for i in client.get("/api/items?sort=newest").json()["items"]]
+        assert by_newest[-1] == "grain.png"
+        rel_res = client.get("/api/items?q=guide&sort=relevance").json()
+        assert rel_res["items"][0]["rel_path"] == "guide.pdf"
+
+
+
 
 
 
