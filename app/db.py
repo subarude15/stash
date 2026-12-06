@@ -9,7 +9,7 @@ import time
 import uuid
 from typing import Any
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 ALLOWED_REVIEWS = {"unreviewed", "reviewed", "deferred"}
 ALLOWED_STATUSES = {"", "concept", "active", "finished", "abandoned"}
@@ -146,6 +146,44 @@ CREATE TABLE IF NOT EXISTS file_ops (
 CREATE INDEX IF NOT EXISTS idx_file_ops_ts ON file_ops(ts DESC);
 """
 
+SCHEMA_V7_UPGRADE_SQL = """
+CREATE TABLE IF NOT EXISTS file_ops_v7 (
+    id TEXT PRIMARY KEY,
+    op TEXT NOT NULL CHECK(op IN ('upload', 'move', 'undo', 'trash', 'restore', 'purge')),
+    src TEXT NOT NULL DEFAULT '',
+    dst TEXT NOT NULL,
+    item_id TEXT,
+    batch_id TEXT NOT NULL DEFAULT '',
+    ts REAL NOT NULL,
+    undone INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO file_ops_v7(id, op, src, dst, item_id, batch_id, ts, undone)
+SELECT id, op, src, dst, item_id, '', ts, undone FROM file_ops;
+DROP TABLE file_ops;
+ALTER TABLE file_ops_v7 RENAME TO file_ops;
+CREATE INDEX IF NOT EXISTS idx_file_ops_ts ON file_ops(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_file_ops_batch ON file_ops(batch_id);
+
+CREATE TABLE IF NOT EXISTS trash_items (
+    id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    op_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    root_id INTEGER NOT NULL,
+    orig_rel_path TEXT NOT NULL,
+    trash_rel_path TEXT NOT NULL,
+    title TEXT NOT NULL,
+    ext TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL DEFAULT 0,
+    metadata_json TEXT NOT NULL,
+    trashed_at REAL NOT NULL,
+    state TEXT NOT NULL DEFAULT 'trashed' CHECK(state IN ('trashed', 'restored', 'purged'))
+);
+CREATE INDEX IF NOT EXISTS idx_trash_state ON trash_items(state, trashed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trash_batch ON trash_items(batch_id);
+CREATE INDEX IF NOT EXISTS idx_trash_op ON trash_items(op_id);
+"""
+
 
 def connect(db_path: str | os.PathLike[str]) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
@@ -183,6 +221,8 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.executescript(SCHEMA_V5_SQL)
     if ver < 6:
         conn.executescript(SCHEMA_V6_SQL)
+    if ver < 7:
+        conn.executescript(SCHEMA_V7_UPGRADE_SQL)
     if ver < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
@@ -611,6 +651,7 @@ def get_state(conn: sqlite3.Connection, scanning: bool) -> dict[str, Any]:
     )
     for k, v in counts.items():
         counts[k] = v or 0
+    counts["trash"] = conn.execute("SELECT COUNT(*) FROM trash_items WHERE state = 'trashed'").fetchone()[0]
 
     kinds = [r[0] for r in conn.execute("SELECT DISTINCT kind FROM items ORDER BY kind")]
     apps = [r[0] for r in conn.execute("SELECT DISTINCT app FROM item_apps ORDER BY app")]
@@ -882,13 +923,14 @@ def record_file_op(
     src: str,
     dst: str,
     item_id: str | None,
+    batch_id: str = "",
     ts: float | None = None,
 ) -> dict[str, Any]:
     op_id = str(uuid.uuid4())
     now = ts if ts is not None else time.time()
     conn.execute(
-        "INSERT INTO file_ops(id, op, src, dst, item_id, ts, undone) VALUES (?, ?, ?, ?, ?, ?, 0)",
-        (op_id, op, src, dst, item_id, now),
+        "INSERT INTO file_ops(id, op, src, dst, item_id, batch_id, ts, undone) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+        (op_id, op, src, dst, item_id, batch_id, now),
     )
     conn.commit()
     return get_file_op(conn, op_id)  # type: ignore[return-value]
@@ -897,9 +939,13 @@ def record_file_op(
 def get_file_op(conn: sqlite3.Connection, op_id: str) -> dict[str, Any] | None:
     row = conn.execute(
         """
-        SELECT f.*, i.title AS item_title, i.ext AS item_ext, i.availability AS item_availability
+        SELECT f.*,
+               COALESCE(i.title, t.title) AS item_title,
+               COALESCE(i.ext, t.ext) AS item_ext,
+               COALESCE(i.availability, t.state) AS item_availability
         FROM file_ops f
         LEFT JOIN items i ON i.id = f.item_id
+        LEFT JOIN trash_items t ON t.op_id = f.id
         WHERE f.id = ?
         """,
         (op_id,),
@@ -914,9 +960,13 @@ def get_file_op(conn: sqlite3.Connection, op_id: str) -> dict[str, Any] | None:
 def list_file_ops(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
-        SELECT f.*, i.title AS item_title, i.ext AS item_ext, i.availability AS item_availability
+        SELECT f.*,
+               COALESCE(i.title, t.title) AS item_title,
+               COALESCE(i.ext, t.ext) AS item_ext,
+               COALESCE(i.availability, t.state) AS item_availability
         FROM file_ops f
         LEFT JOIN items i ON i.id = f.item_id
+        LEFT JOIN trash_items t ON t.op_id = f.id
         ORDER BY f.ts DESC, f.rowid DESC
         LIMIT ?
         """,
@@ -933,6 +983,188 @@ def list_file_ops(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, A
 def mark_file_op_undone(conn: sqlite3.Connection, op_id: str) -> None:
     conn.execute("UPDATE file_ops SET undone = 1 WHERE id = ?", (op_id,))
     conn.commit()
+
+
+def snapshot_item_metadata(conn: sqlite3.Connection, item_id: str) -> dict[str, Any] | None:
+    item = get_item(conn, item_id)
+    if not item:
+        return None
+    raw = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    if not raw:
+        return None
+    return {
+        "id": item["id"],
+        "root_id": item["root_id"],
+        "rel_path": item["rel_path"],
+        "ext": item["ext"],
+        "size": item["size"],
+        "mtime_ns": item["mtime_ns"],
+        "hash": raw["hash"],
+        "kind": item["kind"],
+        "title": item["title"],
+        "notes": item["notes"],
+        "status": item["status"],
+        "favorite": bool(item["favorite"]),
+        "review": item["review"],
+        "preview": item["preview"],
+        "preview_w": item["preview_w"],
+        "preview_h": item["preview_h"],
+        "first_seen": raw["first_seen"],
+        "apps": list(item["apps"]),
+        "tags": list(item["tags"]),
+        "groups": [{"id": g["id"], "role": g.get("role", "")} for g in item["groups"]],
+    }
+
+
+def remove_item_from_catalog(conn: sqlite3.Connection, item_id: str) -> None:
+    row = conn.execute("SELECT rowid FROM items WHERE id = ?", (item_id,)).fetchone()
+    if not row:
+        return
+    conn.execute("DELETE FROM items_fts WHERE rowid = ?", (row["rowid"],))
+    conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
+    _prune_reconcile_hints(conn, {item_id})
+    conn.commit()
+
+
+def record_trash_item(
+    conn: sqlite3.Connection,
+    *,
+    batch_id: str,
+    op_id: str,
+    item_id: str,
+    root_id: int,
+    orig_rel_path: str,
+    trash_rel_path: str,
+    title: str,
+    ext: str,
+    size: int,
+    metadata: dict[str, Any],
+    trashed_at: float | None = None,
+) -> dict[str, Any]:
+    tid = str(uuid.uuid4())
+    ts = trashed_at if trashed_at is not None else time.time()
+    conn.execute(
+        """
+        INSERT INTO trash_items(
+            id, batch_id, op_id, item_id, root_id, orig_rel_path, trash_rel_path,
+            title, ext, size, metadata_json, trashed_at, state
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'trashed')
+        """,
+        (tid, batch_id, op_id, item_id, root_id, orig_rel_path, trash_rel_path, title, ext, size, json.dumps(metadata), ts),
+    )
+    conn.commit()
+    return get_trash_item(conn, tid)  # type: ignore[return-value]
+
+
+def _hydrate_trash_row(r: sqlite3.Row) -> dict[str, Any]:
+    d = dict(r)
+    try:
+        meta = json.loads(d.pop("metadata_json") or "{}")
+    except (ValueError, TypeError):
+        meta = {}
+    d["preview"] = meta.get("preview", "none")
+    d["tags"] = meta.get("tags", [])
+    d["favorite"] = bool(meta.get("favorite", False))
+    d["metadata"] = meta
+    return d
+
+
+def get_trash_item(conn: sqlite3.Connection, trash_id: str) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM trash_items WHERE id = ?", (trash_id,)).fetchone()
+    return _hydrate_trash_row(row) if row else None
+
+
+def list_trash_items(
+    conn: sqlite3.Connection,
+    *,
+    state: str = "trashed",
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM trash_items WHERE state = ? ORDER BY trashed_at DESC, rowid DESC LIMIT ?",
+        (state, limit),
+    ).fetchall()
+    return [_hydrate_trash_row(r) for r in rows]
+
+
+def mark_trash_state(conn: sqlite3.Connection, trash_id: str, new_state: str) -> None:
+    conn.execute("UPDATE trash_items SET state = ? WHERE id = ?", (new_state, trash_id))
+    conn.commit()
+
+
+def restore_item_row(
+    conn: sqlite3.Connection,
+    metadata: dict[str, Any],
+    *,
+    root_id: int,
+    restored_rel_path: str,
+    size: int,
+    mtime_ns: int,
+) -> dict[str, Any]:
+    now = time.time()
+    wanted_id = str(metadata.get("id") or str(uuid.uuid4()))
+    collision = conn.execute("SELECT 1 FROM items WHERE id = ?", (wanted_id,)).fetchone()
+    item_id = str(uuid.uuid4()) if collision else wanted_id
+
+    ext = os.path.splitext(restored_rel_path)[1].lower().lstrip(".") or str(metadata.get("ext") or "")
+    first_seen = float(metadata.get("first_seen") or now)
+    conn.execute(
+        """
+        INSERT INTO items(
+            id, root_id, rel_path, ext, size, mtime_ns, hash,
+            kind, title, notes, status, favorite, review,
+            availability, preview, preview_w, preview_h, reconcile_hint,
+            first_seen, last_seen
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'present', ?, ?, ?, '', ?, ?)
+        """,
+        (
+            item_id,
+            root_id,
+            restored_rel_path,
+            ext,
+            size,
+            mtime_ns,
+            metadata.get("hash"),
+            metadata.get("kind") or "other",
+            metadata.get("title") or os.path.splitext(os.path.basename(restored_rel_path))[0],
+            metadata.get("notes") or "",
+            metadata.get("status") or "",
+            1 if metadata.get("favorite") else 0,
+            metadata.get("review") or "unreviewed",
+            metadata.get("preview") or "pending",
+            metadata.get("preview_w"),
+            metadata.get("preview_h"),
+            first_seen,
+            now,
+        ),
+    )
+
+    apps = metadata.get("apps") or []
+    if apps:
+        conn.executemany(
+            "INSERT OR IGNORE INTO item_apps(item_id, app) VALUES (?, ?)",
+            [(item_id, a) for a in apps if a],
+        )
+
+    for tg in metadata.get("tags") or []:
+        tid = _ensure_tag(conn, str(tg))
+        if tid is not None:
+            conn.execute("INSERT OR IGNORE INTO item_tags(item_id, tag_id) VALUES (?, ?)", (item_id, tid))
+
+    for grp in metadata.get("groups") or []:
+        gid = grp.get("id") if isinstance(grp, dict) else None
+        role = grp.get("role", "") if isinstance(grp, dict) else ""
+        if gid and conn.execute("SELECT 1 FROM groups WHERE id = ?", (gid,)).fetchone():
+            conn.execute(
+                "INSERT OR IGNORE INTO group_items(group_id, item_id, role) VALUES (?, ?, ?)",
+                (gid, item_id, role),
+            )
+
+    sync_fts(conn, item_id)
+    conn.commit()
+    return get_item(conn, item_id)  # type: ignore[return-value]
 
 
 def move_item_path(

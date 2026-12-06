@@ -959,6 +959,9 @@ def _write_cfg_with_write(
     excludes: list[str] | None = None,
     max_upload_mb: int = 2048,
     loose_folders: list[str] | None = None,
+    trash_dir: str = "_Stash_Trash",
+    trash_retention_days: int = 0,
+    junk_patterns: list[str] | None = None,
 ) -> Path:
     cfg = tmp_path / "stash_write.toml"
     data = tmp_path / "data"
@@ -968,6 +971,10 @@ def _write_cfg_with_write(
     loose = loose_folders if loose_folders is not None else ["", "00_Active"]
     loose_toml = ", ".join(f'"{f}"' for f in loose)
     w_root = write_root or ro_root
+    junk_block = ""
+    if junk_patterns is not None:
+        jp = ", ".join(f'"{p}"' for p in junk_patterns)
+        junk_block = f"\n[junk]\npatterns = [{jp}]\n"
     cfg.write_text(
         f'data_dir = "{data}"\n'
         f'cache_dir = "{cache}"\n'
@@ -982,7 +989,10 @@ def _write_cfg_with_write(
         f'enabled = {"true" if enabled else "false"}\n'
         f'root = "{w_root}"\n'
         f'max_upload_mb = {max_upload_mb}\n'
-        f'loose_folders = [{loose_toml}]\n',
+        f'loose_folders = [{loose_toml}]\n'
+        f'trash_dir = "{trash_dir}"\n'
+        f'trash_retention_days = {trash_retention_days}\n'
+        f'{junk_block}',
         encoding="utf-8",
     )
     return cfg
@@ -992,7 +1002,7 @@ def test_writes_disabled_returns_403_and_v5_to_v6_migration(tmp_path: Path) -> N
     import sqlite3
     from app import db as db_mod
 
-    # 1. Migrate a synthetic SCHEMA_VERSION 5 DB copy (with favorite items) to v6
+    # 1. Migrate a synthetic SCHEMA_VERSION 5 DB copy (with favorite items) to latest schema
     v5_path = tmp_path / "v5_stash.db"
     c5 = sqlite3.connect(str(v5_path))
     c5.row_factory = sqlite3.Row
@@ -1008,14 +1018,14 @@ def test_writes_disabled_returns_403_and_v5_to_v6_migration(tmp_path: Path) -> N
 
     mig = db_mod.connect(v5_path)
     db_mod.init_db(mig)
-    assert mig.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert mig.execute("PRAGMA user_version").fetchone()[0] == db_mod.SCHEMA_VERSION
     tables = {r[0] for r in mig.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert "file_ops" in tables
+    assert {"file_ops", "trash_items"} <= tables
     kept = mig.execute("SELECT id, favorite, rel_path FROM items WHERE id = 'keep-me'").fetchone()
     assert kept["favorite"] == 1 and kept["rel_path"] == "brush.png"
     mig.close()
 
-    # 2. Default / disabled write config must return 403 on all write/organize endpoints
+    # 2. Default / disabled write config must return 403 on all write/organize/trash/junk endpoints
     lib = tmp_path / "lib"
     lib.mkdir()
     (lib / "a.png").write_bytes(b"img")
@@ -1032,6 +1042,12 @@ def test_writes_disabled_returns_403_and_v5_to_v6_migration(tmp_path: Path) -> N
         assert client.post("/api/organize/skip", json={"item_id": "x"}).status_code == 403
         assert client.get("/api/file-ops").status_code == 403
         assert client.post("/api/file-ops/abc/undo").status_code == 403
+        assert client.post("/api/trash", json={"item_ids": ["x"]}).status_code == 403
+        assert client.get("/api/trash").status_code == 403
+        assert client.post("/api/trash/restore", json={"trash_ids": ["x"]}).status_code == 403
+        assert client.post("/api/trash/empty", json={"confirm": "EMPTY", "all": True}).status_code == 403
+        assert client.get("/api/junk/candidates").status_code == 403
+        assert client.post("/api/junk/dismiss", json={"key": "zero_bytes"}).status_code == 403
 
 
 def test_writer_safety_escape_no_overwrite_no_delete_and_excludes(tmp_path: Path) -> None:
@@ -1276,6 +1292,248 @@ def test_suggestions_organize_queue_and_group_dominant_folder_prompt(tmp_path: P
         assert "suggested_move" in add_res
         assert add_res["suggested_move"]["folder"] == "Textures/Halftone"
         assert add_res["suggested_move"]["item_ids"] == [loose_id]
+
+
+def test_v6_to_v7_migration_trash_restore_collision_and_scan_exclude(tmp_path: Path) -> None:
+    import sqlite3
+    from app import db as db_mod
+
+    # 1. Verify v6 -> v7 migration preserves existing items, favorites, and file_ops rows
+    v6_path = tmp_path / "v6_stash.db"
+    c6 = sqlite3.connect(str(v6_path))
+    c6.row_factory = sqlite3.Row
+    c6.executescript(db_mod.SCHEMA_SQL + db_mod.SCHEMA_V2_SQL + db_mod.SCHEMA_V4_SQL + db_mod.SCHEMA_V5_SQL + db_mod.SCHEMA_V6_SQL)
+    c6.execute("INSERT INTO roots(id, name, path, display_path) VALUES (1, 'Lib', '/library', 'Lib')")
+    c6.execute(
+        "INSERT INTO items(id, root_id, rel_path, ext, size, mtime_ns, kind, title, favorite, first_seen, last_seen) "
+        "VALUES ('keep-v6', 1, 'art.png', 'png', 256, 1000, 'image', 'Art', 1, 100.0, 100.0)"
+    )
+    c6.execute(
+        "INSERT INTO file_ops(id, op, src, dst, item_id, ts, undone) "
+        "VALUES ('op-v6', 'move', 'a.png', 'art.png', 'keep-v6', 100.0, 0)"
+    )
+    c6.execute("PRAGMA user_version = 6")
+    c6.commit()
+    c6.close()
+
+    mig = db_mod.connect(v6_path)
+    db_mod.init_db(mig)
+    assert mig.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert mig.execute("SELECT favorite FROM items WHERE id = 'keep-v6'").fetchone()["favorite"] == 1
+    assert mig.execute("SELECT op, batch_id FROM file_ops WHERE id = 'op-v6'").fetchone()["batch_id"] == ""
+    mig.close()
+
+    # 2. Full Trash -> catalog removal + scan exclusion -> Restore with collision suffix & metadata preservation
+    lib = tmp_path / "lib"
+    (lib / "Packs" / "JunkSub").mkdir(parents=True)
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (200, 50, 90)).save(buf, format="PNG")
+    (lib / "Packs" / "hero.png").write_bytes(buf.getvalue())
+    (lib / "Packs" / "JunkSub" / "telegram_note.txt").write_text("join channel", encoding="utf-8")
+
+    cfg = _write_cfg_with_write(tmp_path, lib, enabled=True)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+        items_by_path = {i["rel_path"]: i for i in client.get("/api/items").json()["items"]}
+        hero_id = items_by_path["Packs/hero.png"]["id"]
+        grp = client.post("/api/groups", json={"type": "pack", "name": "Hero Pack"}).json()
+        client.patch(
+            "/api/items",
+            json={"ids": [hero_id], "add_tags": ["vintage", "keep"], "favorite": True, "notes": "Print ready"},
+        )
+        client.post(f"/api/groups/{grp['id']}/items", json={"item_ids": [hero_id]})
+
+        # Trash hero.png
+        tr_res = client.post("/api/trash", json={"item_ids": [hero_id]})
+        assert tr_res.status_code == 200
+        tr_data = tr_res.json()
+        assert len(tr_data["trashed"]) == 1
+        trash_row = tr_data["trashed"][0]
+        assert trash_row["trash_rel_path"].startswith("_Stash_Trash/")
+        assert trash_row["trash_rel_path"].endswith("/Packs/hero.png")
+        assert not (lib / "Packs" / "hero.png").exists()
+        assert (lib / trash_row["trash_rel_path"]).exists()
+
+        # Dropped from main catalog & search, and cached thumb remains available for Trash UI
+        assert client.get(f"/api/items/{hero_id}").status_code == 404
+        assert client.get("/api/items?q=hero").json()["total"] == 0
+        assert client.get(f"/api/items/{hero_id}/thumb/s").status_code == 200
+
+        # Scanner excludes _Stash_Trash automatically
+        app.state.run_scan_sync()
+        assert client.get("/api/items?q=hero").json()["total"] == 0
+
+        # Trash whole folder (Packs/JunkSub) in one batch
+        tr_folder = client.post("/api/trash", json={"folder": "Packs/JunkSub"})
+        assert tr_folder.status_code == 200
+        assert len(tr_folder.json()["trashed"]) == 1
+        assert not (lib / "Packs" / "JunkSub" / "telegram_note.txt").exists()
+
+        # Simulate collision at original path before restoring hero.png -> must auto-suffix " (2)"
+        (lib / "Packs" / "hero.png").write_bytes(b"blocker-original")
+        rest = client.post("/api/trash/restore", json={"batch_id": tr_data["batch_id"]})
+        assert rest.status_code == 200
+        restored = rest.json()["restored"][0]
+        assert restored["rel_path"] == "Packs/hero (2).png"
+        assert restored["favorite"] is True
+        assert restored["notes"] == "Print ready"
+        assert set(restored["tags"]) >= {"vintage", "keep"}
+        assert [g["id"] for g in restored["groups"]] == [grp["id"]]
+        assert (lib / "Packs" / "hero.png").read_bytes() == b"blocker-original"
+        assert (lib / "Packs" / "hero (2).png").exists()
+
+        # Undo on trash entry via /api/file-ops/{id}/undo also restores cleanly
+        folder_op_id = tr_folder.json()["ops"][0]["id"]
+        undo_res = client.post(f"/api/file-ops/{folder_op_id}/undo")
+        assert undo_res.status_code == 200
+        assert (lib / "Packs" / "JunkSub" / "telegram_note.txt").exists()
+
+
+def test_purge_safety_containment_and_no_other_unlink_paths(tmp_path: Path) -> None:
+    import ast
+    from app import writer as writer_mod
+
+    # 1. Structural check across app/*.py: only explicit temp/backup cleanup and writer.purge_trashed_file may call unlink/rmtree/remove
+    app_dir = Path(__file__).resolve().parent.parent / "app"
+    for py_file in sorted(app_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                attr = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+                if attr in {"unlink", "rmtree", "remove"}:
+                    if py_file.name == "writer.py":
+                        # In writer.py only tmp_path temp staging and target_real in purge_trashed_file
+                        line_src = py_file.read_text(encoding="utf-8").splitlines()[node.lineno - 1]
+                        assert "tmp_path.unlink" in line_src or "target_real.unlink()" in line_src, f"Unexpected {attr} in writer.py: {line_src}"
+                    elif py_file.name in {"main.py", "previews.py"}:
+                        line_src = py_file.read_text(encoding="utf-8").splitlines()[node.lineno - 1]
+                        assert any(tok in line_src for tok in ("tmp", "old.unlink", "gz_path.unlink")), f"Unexpected {attr} in {py_file.name}: {line_src}"
+                    else:
+                        raise AssertionError(f"Unexpected delete call {attr} in {py_file.name}")
+
+    # 2. purge_trashed_file rejects crafted path outside trash_dir, symlink, and ../
+    lib = tmp_path / "lib"
+    outside = tmp_path / "outside"
+    (lib / "_Stash_Trash" / "batch1").mkdir(parents=True)
+    outside.mkdir()
+    (lib / "keep.png").write_bytes(b"precious")
+    (outside / "secret.txt").write_bytes(b"secret")
+    (lib / "_Stash_Trash" / "batch1" / "sym.png").symlink_to(outside / "secret.txt")
+    (lib / "_Stash_Trash" / "real_junk.txt").write_bytes(b"junk")
+
+    with pytest.raises(writer_mod.UnsafePathError):
+        writer_mod.purge_trashed_file(lib, "keep.png", trash_dir="_Stash_Trash")
+    with pytest.raises(writer_mod.UnsafePathError):
+        writer_mod.purge_trashed_file(lib, "_Stash_Trash/../../outside/secret.txt", trash_dir="_Stash_Trash")
+    with pytest.raises(writer_mod.UnsafePathError):
+        writer_mod.purge_trashed_file(lib, "_Stash_Trash/batch1/sym.png", trash_dir="_Stash_Trash")
+    assert (lib / "keep.png").exists()
+    assert (outside / "secret.txt").exists()
+
+    # 3. Empty Trash endpoint requires confirm='EMPTY', deletes only inside trash_dir, and logs op='purge'
+    cfg = _write_cfg_with_write(tmp_path, lib, enabled=True)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+        kid = client.get("/api/items").json()["items"][0]["id"]
+        tr_id = client.post("/api/trash", json={"item_ids": [kid]}).json()["trashed"][0]["id"]
+        trash_path = lib / client.get("/api/trash").json()["items"][0]["trash_rel_path"]
+        assert trash_path.exists()
+
+        # Wrong confirm token rejected
+        assert client.post("/api/trash/empty", json={"confirm": "nope", "all": True}).status_code == 400
+        assert trash_path.exists()
+
+        # Valid confirm token purges and logs op="purge"
+        emp = client.post("/api/trash/empty", json={"confirm": "EMPTY", "trash_ids": [tr_id]})
+        assert emp.status_code == 200
+        assert emp.json()["purged"] == [tr_id]
+        assert not trash_path.exists()
+        assert client.get("/api/trash").json()["total_count"] == 0
+        ops = client.get("/api/file-ops").json()["ops"]
+        assert ops[0]["op"] == "purge"
+
+
+def test_batch_partial_failures_junk_candidates_and_retention_purge(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    (lib / "PackA").mkdir(parents=True)
+    (lib / "PackB").mkdir(parents=True)
+    (lib / "PackC").mkdir(parents=True)
+
+    # Seed pattern junk, zero-byte, recurring .txt/.url, and 3-folder name+size repeat
+    (lib / "PackA" / "join_telegram_group.url").write_bytes(b"[InternetShortcut]\n")
+    (lib / "PackB" / "telegram_channel.txt").write_bytes(b"t.me/fake")
+    (lib / "PackA" / "all4designer.txt").write_bytes(b"promo")
+    (lib / "PackA" / "IMPORTANT[read].txt").write_bytes(b"warn")
+    (lib / "PackA" / "WARNING [note].txt").write_bytes(b"warn2")
+    (lib / "PackA" / "License[free].txt").write_bytes(b"lic")
+    (lib / "PackA" / "empty_placeholder.png").write_bytes(b"")
+    (lib / "PackA" / "readme.txt").write_bytes(b"hi")
+    (lib / "PackB" / "readme.txt").write_bytes(b"hi")
+    for p in ("PackA", "PackB", "PackC"):
+        (lib / p / "dup_promo_card.pdf").write_bytes(b"%PDF-1.4\nsame-bytes")
+    # Non-junk good asset
+    Image.new("RGB", (40, 40), (30, 200, 80)).save(lib / "PackA" / "real_artwork.png", format="PNG")
+
+    cfg = _write_cfg_with_write(tmp_path, lib, enabled=True, trash_retention_days=7)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+        items = {i["rel_path"]: i for i in client.get("/api/items").json()["items"]}
+        art_id = items["PackA/real_artwork.png"]["id"]
+        tg1_id = items["PackA/join_telegram_group.url"]["id"]
+
+        # Batch endpoints report per-item partial failures without aborting valid IDs
+        patch_res = client.patch("/api/items", json={"ids": [art_id, "missing-id"], "add_tags": ["ok"]}).json()
+        assert len(patch_res["items"]) == 1
+        assert patch_res["failed"] == [{"id": "missing-id", "error": "Item not found"}]
+
+        mv_res = client.post(
+            "/api/items/move",
+            json={"item_ids": [art_id, "missing-id"], "folder": "PackB"},
+        ).json()
+        assert [i["id"] for i in mv_res["items"]] == [art_id]
+        assert mv_res["failed"] == [{"id": "missing-id", "error": "Item not found"}]
+
+        # Junk candidates detect seeded patterns, zero-byte, recurring readme.txt, and 3-folder repeat
+        jk = client.get("/api/junk/candidates").json()
+        keys = {g["key"]: g for g in jk["groups"]}
+        assert "pattern:telegram" in keys and keys["pattern:telegram"]["count"] == 2
+        assert "pattern:all4designer" in keys
+        assert "pattern:important[" in keys
+        assert "pattern:warning [" in keys
+        assert "pattern:license[" in keys
+        assert "zero_bytes" in keys
+        assert "recurring:readme.txt" in keys
+        assert any(k.startswith("repeat:dup_promo_card.pdf:") for k in keys)
+
+        # "Not junk" dismiss hides pattern
+        client.post("/api/junk/dismiss", json={"key": "pattern:all4designer"})
+        jk2 = client.get("/api/junk/candidates").json()
+        assert all(g["key"] != "pattern:all4designer" for g in jk2["groups"])
+
+        # Trash partial failure + retention purge respecting trash_retention_days = 7
+        tr_res = client.post("/api/trash", json={"item_ids": [tg1_id, "missing-id"]}).json()
+        assert len(tr_res["trashed"]) == 1
+        assert tr_res["failed"] == [{"id": "missing-id", "error": "Item not found"}]
+        tg1_trash_id = tr_res["trashed"][0]["id"]
+
+        # Recent trashed item (< 7 days) is NOT purged; item aged > 7 days IS purged
+        assert app.state.run_trash_retention_purge()["purged"] == 0
+        assert client.get("/api/trash").json()["total_count"] == 1
+
+        import time
+        from app import db as db_mod
+        c = db_mod.connect(app.state.cfg["db_path"])
+        c.execute("UPDATE trash_items SET trashed_at = ? WHERE id = ?", (time.time() - 10 * 86400, tg1_trash_id))
+        c.commit()
+        c.close()
+
+        assert app.state.run_trash_retention_purge()["purged"] == 1
+        assert client.get("/api/trash").json()["total_count"] == 0
+
 
 
 
