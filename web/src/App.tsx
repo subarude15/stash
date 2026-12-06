@@ -44,6 +44,7 @@ import {
   triggerScan,
   type AppState,
   type BackupsResponse,
+  type BucketCount,
   type GroupType,
   type Item,
   type ItemQuery,
@@ -112,6 +113,7 @@ export default function App() {
   const [searchInput, setSearchInput] = useState(() => queryFromUrl().q);
   const [appState, setAppState] = useState<AppState | null>(null);
   const [items, setItems] = useState<Item[]>([]);
+  const [buckets, setBuckets] = useState<BucketCount[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -140,6 +142,7 @@ export default function App() {
       const [st, res] = await Promise.all([fetchState(), fetchItems(q)]);
       setAppState(st);
       setItems(res.items);
+      setBuckets(res.buckets);
       setTotal(res.total);
       setError(null);
     } catch (e) {
@@ -152,7 +155,15 @@ export default function App() {
   // Debounce search text into query
   useEffect(() => {
     const t = setTimeout(() => {
-      setQuery((prev) => (prev.q === searchInput ? prev : { ...prev, q: searchInput }));
+      setQuery((prev) => {
+        if (prev.q === searchInput) return prev;
+        const hadQ = prev.q.trim().length > 0;
+        const hasQ = searchInput.trim().length > 0;
+        let sort = prev.sort;
+        if (!hadQ && hasQ && sort === "newest") sort = "relevance";
+        if (hadQ && !hasQ && sort === "relevance") sort = "newest";
+        return { ...prev, q: searchInput, sort };
+      });
     }, 160);
     return () => clearTimeout(t);
   }, [searchInput]);
@@ -415,10 +426,7 @@ export default function App() {
     }));
   }
 
-  const activeFilters = [
-    ...query.types.map((t) => ({ key: "types" as keyof ItemQuery, val: t, label: `Type: ${t}` })),
-    query.recent_days && { key: "recent_days", label: `Recent: ${query.recent_days}d` },
-    query.favorite && { key: "favorite", label: "Favorites" },
+  const secondaryFilters = [
     query.kind && { key: "kind", label: `Kind: ${query.kind}` },
     query.app && { key: "app", label: `App: ${query.app}` },
     query.tag && { key: "tag", label: `Tag: ${query.tag}` },
@@ -427,6 +435,24 @@ export default function App() {
     query.availability && { key: "availability", label: `Availability: ${query.availability}` },
     query.duplicates && { key: "duplicates", label: "Duplicates only" },
   ].filter(Boolean) as { key: keyof ItemQuery; val?: string; label: string }[];
+
+  const hasAnyFilter =
+    query.q.trim().length > 0 ||
+    query.types.length > 0 ||
+    Boolean(query.recent_days) ||
+    query.favorite ||
+    secondaryFilters.length > 0;
+
+  const visibleBuckets = useMemo(() => {
+    const base = appState?.facets.buckets ?? buckets;
+    const liveMap = new Map(buckets.map((b) => [b.id, b.count]));
+    return base
+      .filter((b) => b.count > 0 || (liveMap.get(b.id) ?? 0) > 0 || query.types.includes(b.id))
+      .map((b) => ({
+        ...b,
+        count: liveMap.has(b.id) ? liveMap.get(b.id)! : b.count,
+      }));
+  }, [appState?.facets.buckets, buckets, query.types]);
 
   const hasFixtureRoot = appState?.roots.some((r) => r.is_fixture) ?? false;
   const unavailableRoots = appState?.roots.filter((r) => r.status === "unavailable") ?? [];
@@ -511,11 +537,12 @@ export default function App() {
       </select>
       <select
         aria-label="Sort items"
-        value={query.sort}
+        value={query.q.trim() ? query.sort : query.sort === "relevance" ? "newest" : query.sort}
         onChange={(e) => setQuery((p) => ({ ...p, sort: e.target.value }))}
         className="rounded-md bg-zinc-900 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-amber-500"
       >
-        <option value="recent">Recent</option>
+        {query.q.trim() && <option value="relevance">Relevance</option>}
+        <option value="newest">Newest</option>
         <option value="name">Name</option>
         <option value="size">Size</option>
       </select>
@@ -923,7 +950,94 @@ export default function App() {
             </button>
           </div>
 
-          {/* Desktop/tablet filter bar */}
+          {/* Horizontally scrollable quick filter bar (44px touch targets on phone, compact on desktop) */}
+          <div
+            role="region"
+            aria-label="Filter chips"
+            className="flex w-full min-w-0 items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          >
+            <button
+              type="button"
+              onClick={() => setQuery((p) => ({ ...p, favorite: !p.favorite }))}
+              aria-pressed={query.favorite}
+              className={`min-h-[44px] md:min-h-8 shrink-0 inline-flex items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors ${
+                query.favorite
+                  ? "border-rose-500/60 bg-rose-500/15 text-rose-200"
+                  : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              <Heart className={`w-3.5 h-3.5 ${query.favorite ? "fill-rose-400 text-rose-400" : ""}`} />
+              <span>Favorites</span>
+              <span className="tabular-nums text-[11px] opacity-75">{appState?.counts.favorites ?? 0}</span>
+            </button>
+
+            <select
+              aria-label="Filter by recent"
+              value={query.recent_days}
+              onChange={(e) => setQuery((p) => ({ ...p, recent_days: e.target.value }))}
+              className={`min-h-[44px] md:min-h-8 shrink-0 rounded-full border px-3 text-xs font-medium focus:outline-none focus:border-amber-500 ${
+                query.recent_days
+                  ? "border-amber-500 bg-amber-500/15 text-amber-200"
+                  : "border-zinc-800 bg-zinc-900 text-zinc-300"
+              }`}
+            >
+              <option value="">Recent</option>
+              <option value="7">Recent: 7d</option>
+              <option value="30">Recent: 30d</option>
+              <option value="90">Recent: 90d</option>
+            </select>
+
+            {visibleBuckets.map((b) => {
+              const active = query.types.includes(b.id);
+              return (
+                <button
+                  key={b.id}
+                  type="button"
+                  onClick={() =>
+                    setQuery((p) => ({
+                      ...p,
+                      types: active ? p.types.filter((t) => t !== b.id) : [...p.types, b.id],
+                    }))
+                  }
+                  aria-pressed={active}
+                  className={`min-h-[44px] md:min-h-8 shrink-0 inline-flex items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors ${
+                    active
+                      ? "border-amber-500 bg-amber-500/15 text-amber-200"
+                      : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                  }`}
+                >
+                  <span>{b.label}</span>
+                  <span className="tabular-nums text-[11px] opacity-75">{b.count}</span>
+                </button>
+              );
+            })}
+
+            <select
+              aria-label="Sort results"
+              value={query.q.trim() ? query.sort : query.sort === "relevance" ? "newest" : query.sort}
+              onChange={(e) => setQuery((p) => ({ ...p, sort: e.target.value }))}
+              className="min-h-[44px] md:min-h-8 shrink-0 rounded-full border border-zinc-800 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 focus:outline-none focus:border-amber-500"
+            >
+              {query.q.trim() && <option value="relevance">Sort: Relevance</option>}
+              <option value="newest">Sort: Newest</option>
+              <option value="name">Sort: Name</option>
+              <option value="size">Sort: Size</option>
+            </select>
+
+            {hasAnyFilter && (
+              <button
+                type="button"
+                onClick={clearFilters}
+                aria-label="Clear all filters"
+                className="min-h-[44px] md:min-h-8 shrink-0 inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Clear</span>
+              </button>
+            )}
+          </div>
+
+          {/* Desktop/tablet secondary filter bar */}
           <div className="hidden md:flex flex-wrap items-center gap-2">
             {filterSelects}
             {(appState?.counts.duplicates ?? 0) > 0 && (
@@ -945,23 +1059,17 @@ export default function App() {
             </span>
           </div>
 
-          {/* Active filter chips */}
-          {activeFilters.length > 0 && (
+          {/* Secondary active filter pills (kind/app/tag/ext/review/availability/duplicates) */}
+          {secondaryFilters.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
-              {activeFilters.map((f) => (
+              {secondaryFilters.map((f) => (
                 <button
-                  key={`${String(f.key)}-${f.val ?? ""}`}
+                  key={String(f.key)}
                   type="button"
                   onClick={() =>
-                    setQuery((p) => {
-                      if (f.key === "types" && f.val) {
-                        return { ...p, types: p.types.filter((t) => t !== f.val) };
-                      }
-                      if (f.key === "duplicates" || f.key === "favorite") {
-                        return { ...p, [f.key]: false };
-                      }
-                      return { ...p, [f.key]: "" };
-                    })
+                    setQuery((p) =>
+                      f.key === "duplicates" ? { ...p, duplicates: false } : { ...p, [f.key]: "" }
+                    )
                   }
                   className="inline-flex items-center gap-1 rounded-full bg-zinc-800 px-2.5 py-0.5 text-xs text-zinc-200 hover:bg-zinc-700"
                 >
@@ -1051,7 +1159,7 @@ export default function App() {
                 <div className="flex flex-col items-center justify-center text-center py-20 px-4">
                   <FolderOpen className="w-10 h-10 text-zinc-600 mb-3" />
                   <p className="text-sm font-medium text-zinc-200">
-                    {activeFilters.length > 0 || query.q
+                    {hasAnyFilter
                       ? "No items match the current search or filters"
                       : query.group_id
                         ? "This group has no items yet"
@@ -1060,7 +1168,7 @@ export default function App() {
                           : "No cataloged items yet"}
                   </p>
                   <p className="text-xs text-zinc-500 mt-1 max-w-sm">
-                    {activeFilters.length > 0 || query.q
+                    {hasAnyFilter
                       ? "Try clearing a filter or broadening your search terms."
                       : query.group_id
                         ? "Add items from the Library using the Inspector or multi-select."
@@ -1068,7 +1176,7 @@ export default function App() {
                           ? "Click Rescan to index your configured library folders."
                           : "Switch back to Library to browse all indexed assets."}
                   </p>
-                  {(activeFilters.length > 0 || query.q) && (
+                  {hasAnyFilter && (
                     <button
                       type="button"
                       onClick={clearFilters}
@@ -1221,7 +1329,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => void loadMore()}
-                    className="rounded-lg border border-zinc-800 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                    className="min-h-[44px] md:min-h-0 rounded-lg border border-zinc-800 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
                   >
                     Load more ({items.length} of {total})
                   </button>
