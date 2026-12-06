@@ -30,6 +30,7 @@ import {
   createGroup,
   deleteGroup,
   fetchBackups,
+  fetchItem,
   fetchItems,
   fetchState,
   forgetItems,
@@ -53,6 +54,7 @@ import {
 } from "./api.ts";
 import { GroupBanner, GroupsDirectory } from "./GroupsView.tsx";
 import { Inspector, KindGlyph } from "./Inspector.tsx";
+import { mergeUpdatedItems, resolveInspectorNav, type InspectorPin } from "./inspectorSession.ts";
 
 function queryFromUrl(): ItemQuery {
   const p = new URLSearchParams(window.location.search);
@@ -120,6 +122,7 @@ export default function App() {
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [pinnedSession, setPinnedSession] = useState<InspectorPin | null>(null);
   const [selectMode, setSelectMode] = useState(false);
   const [viewLayout, setViewLayout] = useState<"grid" | "list">("grid");
   const [thumbSize, setThumbSize] = useState(200);
@@ -135,6 +138,7 @@ export default function App() {
   const filterDialogRef = useRef<HTMLDialogElement>(null);
   const backupDialogRef = useRef<HTMLDialogElement>(null);
   const slashGuardRef = useRef(0);
+  const dirtyWhileInspectingRef = useRef(false);
 
   const loadData = useCallback(async (q: ItemQuery, quiet = false) => {
     if (!quiet) setLoading(true);
@@ -169,6 +173,8 @@ export default function App() {
   }, [searchInput]);
 
   useEffect(() => {
+    setPinnedSession(null);
+    dirtyWhileInspectingRef.current = false;
     writeQueryToUrl(query);
     void loadData(query);
   }, [query, loadData]);
@@ -182,31 +188,71 @@ export default function App() {
     return () => clearInterval(id);
   }, [appState?.scanning, query, loadData]);
 
-  const activeItem = useMemo(
-    () => (selectedIds.length === 1 ? items.find((i) => i.id === selectedIds[0]) ?? null : null),
-    [items, selectedIds]
+  const { activeItem, prevId, nextId, anchorIndex } = useMemo(
+    () =>
+      resolveInspectorNav(
+        items,
+        inspectorOpen && selectedIds.length === 1 ? selectedIds[0] : null,
+        pinnedSession
+      ),
+    [items, inspectorOpen, selectedIds, pinnedSession]
   );
-  const activeIndex = useMemo(
-    () => (activeItem ? items.findIndex((i) => i.id === activeItem.id) : -1),
-    [items, activeItem]
+
+  const flushDirtyRefresh = useCallback(() => {
+    if (!dirtyWhileInspectingRef.current) return;
+    dirtyWhileInspectingRef.current = false;
+    void loadData(query, true);
+  }, [query, loadData]);
+
+  const closeInspector = useCallback(() => {
+    setInspectorOpen(false);
+    setSelectedIds([]);
+    setPinnedSession(null);
+    flushDirtyRefresh();
+  }, [flushDirtyRefresh]);
+
+  const navigateToItem = useCallback(
+    (id: string) => {
+      setPinnedSession(null);
+      setSelectedIds([id]);
+      setInspectorOpen(true);
+      flushDirtyRefresh();
+    },
+    [flushDirtyRefresh]
   );
+
   const goPrev = useCallback(() => {
-    if (activeIndex > 0) setSelectedIds([items[activeIndex - 1].id]);
-  }, [activeIndex, items]);
+    if (prevId) navigateToItem(prevId);
+  }, [prevId, navigateToItem]);
+
   const goNext = useCallback(() => {
-    if (activeIndex >= 0 && activeIndex < items.length - 1) setSelectedIds([items[activeIndex + 1].id]);
-  }, [activeIndex, items]);
+    if (nextId) navigateToItem(nextId);
+  }, [nextId, navigateToItem]);
+
+  const pinInspectedItem = useCallback(
+    (updated: Item, allUpdated: Item[] = [updated]) => {
+      setItems((prev) => mergeUpdatedItems(prev, allUpdated));
+      setPinnedSession({ item: updated, anchorIndex });
+      dirtyWhileInspectingRef.current = true;
+    },
+    [anchorIndex]
+  );
 
   const handlePatch = useCallback(
     async (payload: PatchPayload) => {
       try {
-        await patchItems(payload);
-        await loadData(query, true);
+        const res = await patchItems(payload);
+        if (inspectorOpen && activeItem && payload.ids.includes(activeItem.id)) {
+          const updated = res.items.find((it) => it.id === activeItem.id) ?? activeItem;
+          pinInspectedItem(updated, res.items);
+        } else {
+          await loadData(query, true);
+        }
       } catch (e) {
         setError(e instanceof Error ? e.message : "Failed to save changes");
       }
     },
-    [query, loadData]
+    [inspectorOpen, activeItem, pinInspectedItem, query, loadData]
   );
 
   const handleToggleFavorite = useCallback(
@@ -214,14 +260,18 @@ export default function App() {
       const next = !item.favorite;
       setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, favorite: next } : it)));
       try {
-        await setItemFavorite(item.id, next);
-        await loadData(query, true);
+        const updated = await setItemFavorite(item.id, next);
+        if (inspectorOpen && activeItem?.id === item.id) {
+          pinInspectedItem(updated);
+        } else {
+          await loadData(query, true);
+        }
       } catch (e) {
         setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, favorite: item.favorite } : it)));
         setError(e instanceof Error ? e.message : "Failed to update favorite");
       }
     },
-    [query, loadData]
+    [inspectorOpen, activeItem, pinInspectedItem, query, loadData]
   );
 
   const handleScan = useCallback(
@@ -277,49 +327,68 @@ export default function App() {
     async (groupId: string, itemIds: string[], role = "") => {
       try {
         await addGroupItems(groupId, itemIds, role);
-        await loadData(query, true);
+        if (inspectorOpen && activeItem && itemIds.includes(activeItem.id)) {
+          const updated = await fetchItem(activeItem.id);
+          pinInspectedItem(updated);
+        } else {
+          await loadData(query, true);
+        }
       } catch (e) {
         setError(e instanceof Error ? e.message : "Failed to add to group");
       }
     },
-    [query, loadData]
+    [inspectorOpen, activeItem, pinInspectedItem, query, loadData]
   );
 
   const handleRemoveGroupItems = useCallback(
     async (groupId: string, itemIds: string[]) => {
       try {
         await removeGroupItems(groupId, itemIds);
-        await loadData(query, true);
+        if (inspectorOpen && activeItem && itemIds.includes(activeItem.id)) {
+          const updated = await fetchItem(activeItem.id);
+          pinInspectedItem(updated);
+        } else {
+          await loadData(query, true);
+        }
       } catch (e) {
         setError(e instanceof Error ? e.message : "Failed to remove from group");
       }
     },
-    [query, loadData]
+    [inspectorOpen, activeItem, pinInspectedItem, query, loadData]
   );
 
   const handleReconcile = useCallback(
     async (itemId: string, targetId: string | null) => {
       try {
         await reconcileItem(itemId, targetId);
-        await loadData(query, true);
+        if (inspectorOpen && activeItem?.id === itemId && targetId === null) {
+          const updated = await fetchItem(itemId);
+          pinInspectedItem(updated);
+        } else {
+          await loadData(query, true);
+        }
       } catch (e) {
         setError(e instanceof Error ? e.message : "Failed to reconcile item");
       }
     },
-    [query, loadData]
+    [inspectorOpen, activeItem, pinInspectedItem, query, loadData]
   );
 
   const handleForget = useCallback(
     async (ids: string[]) => {
       try {
         await forgetItems(ids);
+        if (activeItem && ids.includes(activeItem.id)) {
+          setPinnedSession(null);
+          dirtyWhileInspectingRef.current = false;
+        }
         setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
         await loadData(query, true);
       } catch (e) {
         setError(e instanceof Error ? e.message : "Failed to forget item");
       }
     },
-    [query, loadData]
+    [activeItem, query, loadData]
   );
 
   const handleConfirmMissing = useCallback(
@@ -365,14 +434,20 @@ export default function App() {
       if (inField) return;
 
       if (e.key === "Escape") {
-        setSelectedIds([]);
+        closeInspector();
         setSelectMode(false);
         return;
       }
 
-      if ((e.key === "j" || e.key === "ArrowRight" || e.key === "k" || e.key === "ArrowLeft") && items.length > 0) {
+      if ((e.key === "j" || e.key === "ArrowRight" || e.key === "k" || e.key === "ArrowLeft") && (items.length > 0 || activeItem)) {
         e.preventDefault();
         const forward = e.key === "j" || e.key === "ArrowRight";
+        if (inspectorOpen && activeItem) {
+          const targetId = forward ? nextId : prevId;
+          if (targetId) navigateToItem(targetId);
+          return;
+        }
+        if (items.length === 0) return;
         const idx = selectedIds.length === 1 ? items.findIndex((i) => i.id === selectedIds[0]) : -1;
         const nextIdx =
           idx === -1
@@ -380,8 +455,7 @@ export default function App() {
               ? 0
               : items.length - 1
             : Math.max(0, Math.min(items.length - 1, idx + (forward ? 1 : -1)));
-        setSelectedIds([items[nextIdx].id]);
-        setInspectorOpen(true);
+        navigateToItem(items[nextIdx].id);
         return;
       }
 
@@ -395,14 +469,17 @@ export default function App() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [items, selectedIds, handlePatch]);
+  }, [items, selectedIds, inspectorOpen, activeItem, prevId, nextId, closeInspector, navigateToItem, handlePatch]);
 
   function selectTile(id: string, toggle: boolean) {
     if (toggle || selectMode) {
       setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
     } else {
+      const switchingAway = activeItem !== null && activeItem.id !== id;
+      setPinnedSession(null);
       setSelectedIds([id]);
       setInspectorOpen(true);
+      if (switchingAway) flushDirtyRefresh();
     }
   }
 
@@ -941,7 +1018,10 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setInspectorOpen((v) => !v)}
+              onClick={() => {
+                if (inspectorOpen) closeInspector();
+                else setInspectorOpen(true);
+              }}
               aria-label="Toggle inspector"
               aria-pressed={inspectorOpen}
               className="hidden md:flex shrink-0 items-center justify-center w-9 h-9 rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
@@ -1347,18 +1427,18 @@ export default function App() {
             item={activeItem}
             allTags={allTagNames}
             allGroups={appState?.groups ?? []}
-            hasPrev={activeIndex > 0}
-            hasNext={activeIndex >= 0 && activeIndex < items.length - 1}
+            hasPrev={prevId !== null}
+            hasNext={nextId !== null}
             onPrev={goPrev}
             onNext={goNext}
-            onClose={() => {
-              setInspectorOpen(false);
-              setSelectedIds([]);
-            }}
+            onClose={closeInspector}
             onPatch={handlePatch}
             onAddGroup={handleAddGroupItems}
             onRemoveGroup={handleRemoveGroupItems}
-            onOpenGroup={(gid) => setQuery((p) => ({ ...p, view: "library", group_id: gid }))}
+            onOpenGroup={(gid) => {
+              closeInspector();
+              setQuery((p) => ({ ...p, view: "library", group_id: gid }));
+            }}
             onReconcile={handleReconcile}
             onForget={handleForget}
           />
@@ -1373,19 +1453,16 @@ export default function App() {
               item={activeItem}
               allTags={allTagNames}
               allGroups={appState?.groups ?? []}
-              hasPrev={activeIndex > 0}
-              hasNext={activeIndex >= 0 && activeIndex < items.length - 1}
+              hasPrev={prevId !== null}
+              hasNext={nextId !== null}
               onPrev={goPrev}
               onNext={goNext}
-              onClose={() => {
-                setInspectorOpen(false);
-                setSelectedIds([]);
-              }}
+              onClose={closeInspector}
               onPatch={handlePatch}
               onAddGroup={handleAddGroupItems}
               onRemoveGroup={handleRemoveGroupItems}
               onOpenGroup={(gid) => {
-                setInspectorOpen(false);
+                closeInspector();
                 setQuery((p) => ({ ...p, view: "library", group_id: gid }));
               }}
               onReconcile={handleReconcile}

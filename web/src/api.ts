@@ -200,6 +200,10 @@ export function fetchItems(
   return req(`/api/items?${p.toString()}`);
 }
 
+export function fetchItem(itemId: string): Promise<Item> {
+  return req(`/api/items/${itemId}`);
+}
+
 export function setItemFavorite(itemId: string, favorite: boolean): Promise<Item> {
   return req(`/api/items/${itemId}/favorite`, { method: favorite ? "PUT" : "DELETE" });
 }

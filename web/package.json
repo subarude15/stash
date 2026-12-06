@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build"
+    "build": "tsc -b && vite build",
+    "test": "node --experimental-strip-types --test tests/inspectorSession.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",

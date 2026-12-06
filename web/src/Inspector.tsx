@@ -98,22 +98,6 @@ export function Inspector({
   }, [item.id, item.title, item.notes]);
 
   useEffect(() => {
-    function onKey(e: KeyboardEvent) {
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) return;
-      if (e.key === "ArrowLeft" && hasPrev && onPrev) {
-        e.preventDefault();
-        onPrev();
-      } else if (e.key === "ArrowRight" && hasNext && onNext) {
-        e.preventDefault();
-        onNext();
-      }
-    }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [hasPrev, hasNext, onPrev, onNext]);
-
-  useEffect(() => {
     setMembers(null);
     if (!isZipBased || item.availability !== "present") {
       setMembersLoading(false);
