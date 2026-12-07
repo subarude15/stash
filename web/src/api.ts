@@ -670,3 +670,99 @@ export function resolveDuplicates(
     body: JSON.stringify({ groups }),
   });
 }
+
+export interface JobInfo {
+  id: string;
+  kind: string;
+  label: string;
+  batch_id: string;
+  status: "running" | "done" | "partial" | "failed";
+  done: number;
+  total: number;
+  error: string;
+  item_ids: string[];
+  result: {
+    batch_id?: string;
+    count?: number;
+    total_bytes?: number;
+    failed?: (BatchFailure & { path?: string })[];
+    trashed_item_ids?: string[];
+    moved_ids?: string[];
+  };
+  started_at: number;
+  updated_at: number;
+  finished_at: number | null;
+}
+
+export interface JobStartResponse {
+  job_id: string;
+  job: JobInfo;
+}
+
+export function fetchJobs(limit = 15): Promise<{ jobs: JobInfo[] }> {
+  return req(`/api/jobs?limit=${limit}`);
+}
+
+export function fetchJob(jobId: string): Promise<JobInfo> {
+  return req(`/api/jobs/${encodeURIComponent(jobId)}`);
+}
+
+export function startMoveJob(
+  itemIds: string[],
+  folder: string,
+  newSubfolder = ""
+): Promise<JobStartResponse> {
+  return req("/api/items/move", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ item_ids: itemIds, folder, new_subfolder: newSubfolder, async_job: true }),
+  });
+}
+
+export function startTrashJob(payload: {
+  item_ids?: string[];
+  folder?: string;
+  kind?: "trash" | "junk_trash" | "trash_folder";
+}): Promise<JobStartResponse> {
+  return req("/api/trash", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...payload, async_job: true }),
+  });
+}
+
+export function startRestoreJob(payload: {
+  trash_ids?: string[];
+  op_ids?: string[];
+  batch_id?: string;
+}): Promise<JobStartResponse> {
+  return req("/api/trash/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...payload, async_job: true }),
+  });
+}
+
+export function startEmptyTrashJob(payload: {
+  confirm: string;
+  trash_ids?: string[];
+  batch_id?: string;
+  all?: boolean;
+}): Promise<JobStartResponse> {
+  return req("/api/trash/empty", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...payload, async_job: true }),
+  });
+}
+
+export function startResolveDuplicatesJob(
+  groups: { keep_id: string; trash_ids: string[] }[]
+): Promise<JobStartResponse> {
+  return req("/api/duplicates/resolve", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ groups, async_job: true }),
+  });
+}
+

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, CopyCheck, Eye, Heart, Sparkles, Trash2 } from "lucide-react";
+import { Check, CopyCheck, Eye, Heart, Loader2, Sparkles, Trash2 } from "lucide-react";
 import { formatBytes, previewImageUrl, type DuplicateGroup, type DuplicatesResponse, type Item } from "./api.ts";
 import { KindGlyph } from "./Inspector.tsx";
 
@@ -7,6 +7,8 @@ interface Props {
   data: DuplicatesResponse | null;
   loading: boolean;
   busy: boolean;
+  resolvingKey?: string | null;
+  pendingItemIds?: Set<string>;
   onResolveGroup: (group: DuplicateGroup, keepItem: Item, trashItems: Item[]) => void;
   onPickGroup: (group: DuplicateGroup, keepItem: Item) => void;
   onResolveAll: (data: DuplicatesResponse) => void;
@@ -32,6 +34,8 @@ export function DuplicatesView({
   data,
   loading,
   busy,
+  resolvingKey = null,
+  pendingItemIds = new Set(),
   onResolveGroup,
   onPickGroup,
   onResolveAll,
@@ -41,6 +45,7 @@ export function DuplicatesView({
   const groups = data?.groups ?? [];
   const groupCount = data?.group_count ?? 0;
   const totalReclaimable = data?.total_reclaimable_bytes ?? 0;
+  const isResolvingAll = busy && resolvingKey === "all";
 
   return (
     <div className="space-y-3 max-w-4xl mx-auto">
@@ -56,12 +61,21 @@ export function DuplicatesView({
         {groups.length > 0 && data && (
           <button
             type="button"
+            aria-busy={isResolvingAll}
             disabled={busy}
             onClick={() => onResolveAll(data)}
-            className="min-h-[44px] w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+            className="min-h-[44px] w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-60"
           >
-            <CopyCheck className="w-4 h-4 shrink-0" />
-            <span>Resolve all with suggested keep</span>
+            {isResolvingAll ? (
+              <Loader2 className="w-4 h-4 shrink-0 animate-spin motion-reduce:animate-none" />
+            ) : (
+              <CopyCheck className="w-4 h-4 shrink-0" />
+            )}
+            <span>
+              {isResolvingAll
+                ? `Resolving ${groups.length} ${groups.length === 1 ? "group" : "groups"}…`
+                : "Resolve all with suggested keep"}
+            </span>
           </button>
         )}
       </div>
@@ -89,6 +103,8 @@ export function DuplicatesView({
                 : group.suggested_keep_id;
             const keepItem = group.items.find((i) => i.id === keepId) ?? group.items[0];
             const otherItems = group.items.filter((i) => i.id !== keepItem.id);
+            const groupPending = group.items.some((i) => pendingItemIds.has(i.id));
+            const isGroupBusy = (busy && resolvingKey === group.hash) || groupPending;
 
             return (
               <section
@@ -117,6 +133,7 @@ export function DuplicatesView({
                     const isSuggested = it.id === group.suggested_keep_id;
                     const imgUrl = previewImageUrl(it, "s");
                     const modDate = formatModifiedDate(it);
+                    const itemPending = pendingItemIds.has(it.id);
 
                     return (
                       <div
@@ -131,17 +148,24 @@ export function DuplicatesView({
                           }
                         }}
                         aria-pressed={isKeep}
-                        className={`flex items-start gap-2.5 rounded-lg border p-2.5 text-left transition-colors cursor-pointer select-none ${
-                          isKeep
-                            ? "border-amber-500 bg-amber-500/10"
-                            : "border-zinc-800 bg-zinc-950/70 hover:border-zinc-700"
+                        className={`flex items-start gap-2.5 rounded-lg border p-2.5 text-left transition-all cursor-pointer select-none ${
+                          itemPending
+                            ? "opacity-55 border-zinc-800 bg-zinc-950/70"
+                            : isKeep
+                              ? "border-amber-500 bg-amber-500/10"
+                              : "border-zinc-800 bg-zinc-950/70 hover:border-zinc-700"
                         }`}
                       >
-                        <div className="w-12 h-11 rounded bg-zinc-900 border border-zinc-800 flex items-center justify-center shrink-0 overflow-hidden p-0.5">
+                        <div className="relative w-12 h-11 rounded bg-zinc-900 border border-zinc-800 flex items-center justify-center shrink-0 overflow-hidden p-0.5">
                           {imgUrl ? (
                             <img src={imgUrl} alt="" loading="lazy" className="max-w-full max-h-full object-contain" />
                           ) : (
                             <KindGlyph item={it} className="w-5 h-5 text-zinc-400" />
+                          )}
+                          {itemPending && (
+                            <span className="absolute inset-0 flex items-center justify-center bg-zinc-950/75">
+                              <Loader2 className="w-4 h-4 animate-spin motion-reduce:animate-none text-amber-400" />
+                            </span>
                           )}
                         </div>
 
@@ -216,16 +240,25 @@ export function DuplicatesView({
                 <div className="flex flex-wrap items-center gap-2 pt-0.5">
                   <button
                     type="button"
-                    disabled={busy || otherItems.length === 0}
+                    aria-busy={isGroupBusy}
+                    disabled={busy || isGroupBusy || otherItems.length === 0}
                     onClick={() => onResolveGroup(group, keepItem, otherItems)}
-                    className="min-h-[44px] flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs font-medium text-red-200 hover:bg-red-500/25 disabled:opacity-50"
+                    className="min-h-[44px] flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs font-medium text-red-200 hover:bg-red-500/25 disabled:opacity-60"
                   >
-                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                    <span>Trash the other {otherItems.length === 1 ? "copy" : `${otherItems.length} copies`}</span>
+                    {isGroupBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
+                    ) : (
+                      <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>
+                      {isGroupBusy
+                        ? `Moving ${otherItems.length} ${otherItems.length === 1 ? "copy" : "copies"} to Trash…`
+                        : `Trash the other ${otherItems.length === 1 ? "copy" : `${otherItems.length} copies`}`}
+                    </span>
                   </button>
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || isGroupBusy}
                     onClick={() => onPickGroup(group, keepItem)}
                     className="min-h-[44px] inline-flex items-center justify-center rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
                   >

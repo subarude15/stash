@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   FolderPlus,
+  Loader2,
   RefreshCw,
   Sparkles,
   UploadCloud,
@@ -72,6 +73,7 @@ export function UploadView({
   const [suggestion, setSuggestion] = useState<UploadSuggestionResponse | null>(null);
 
   const [tasks, setTasks] = useState<FileUploadTask[]>([]);
+  const [batchRunIds, setBatchRunIds] = useState<string[]>([]);
   const [uploading, setUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -162,6 +164,7 @@ export function UploadView({
   async function handleUploadAll() {
     const pending = tasks.filter((t) => t.status === "queued" || t.status === "error");
     if (pending.length === 0 || uploading) return;
+    setBatchRunIds(pending.map((t) => t.id));
     setUploading(true);
     saveUploadPrefs({ folder, tags });
     let anySuccess = false;
@@ -178,6 +181,19 @@ export function UploadView({
 
   const completedItems = tasks.filter((t) => t.status === "done" && t.item).map((t) => t.item!);
   const pendingCount = tasks.filter((t) => t.status === "queued" || t.status === "error").length;
+  const batchTasks = batchRunIds.length > 0 ? tasks.filter((t) => batchRunIds.includes(t.id)) : [];
+  const batchTotal = batchTasks.length;
+  const batchDoneCount = batchTasks.filter((t) => t.status === "done").length;
+  const batchErrorCount = batchTasks.filter((t) => t.status === "error").length;
+  const batchProgressPct =
+    batchTotal > 0
+      ? Math.round(
+          batchTasks.reduce(
+            (acc, t) => acc + (t.status === "done" ? 100 : t.status === "error" ? 100 : t.progress),
+            0
+          ) / batchTotal
+        )
+      : 0;
   const oversizedPending = tasks.filter(
     (t) => (t.status === "queued" || t.status === "error") && isOversizedForRemote(t.file.size)
   );
@@ -236,6 +252,30 @@ export function UploadView({
 
         {tasks.length > 0 && (
           <div className="space-y-2 text-left pt-1">
+            {(uploading || (batchTotal > 1 && batchDoneCount + batchErrorCount > 0)) && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs font-medium text-amber-100">
+                  <span className="flex items-center gap-1.5">
+                    {uploading && <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-amber-400" />}
+                    <span>
+                      {batchDoneCount} of {batchTotal} uploaded
+                      {batchErrorCount > 0 ? ` (${batchErrorCount} failed)` : ""}
+                    </span>
+                  </span>
+                  <span className="text-[11px] tabular-nums text-amber-300">{batchProgressPct}%</span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${batchErrorCount > 0 && !uploading ? "bg-amber-400" : "bg-amber-500"}`}
+                    style={{ width: `${batchProgressPct}%` }}
+                  />
+                </div>
+              </div>
+            )}
             {tasks.map((t) => {
               const over95 = isOversizedForRemote(t.file.size);
               return (
@@ -447,14 +487,19 @@ export function UploadView({
 
       <button
         type="button"
+        aria-busy={uploading}
         disabled={pendingCount === 0 || uploading}
         onClick={() => void handleUploadAll()}
-        className="w-full min-h-[48px] flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 text-sm font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-40"
+        className="w-full min-h-[48px] flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 text-sm font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-60"
       >
-        <FolderPlus className="w-4 h-4" />
+        {uploading ? (
+          <Loader2 className="w-4 h-4 animate-spin motion-reduce:animate-none" />
+        ) : (
+          <FolderPlus className="w-4 h-4" />
+        )}
         <span>
           {uploading
-            ? "Uploading & indexing..."
+            ? `Uploading ${Math.min(batchDoneCount + batchErrorCount + 1, batchTotal)} of ${batchTotal}…`
             : pendingCount > 0
               ? `Upload ${pendingCount} ${pendingCount === 1 ? "file" : "files"}`
               : "Select files above to upload"}

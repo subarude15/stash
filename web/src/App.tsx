@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   AlertTriangle,
   Check,
+  CheckCircle2,
   CheckSquare,
   Database,
   FolderKanban,
@@ -13,6 +15,7 @@ import {
   Layers,
   LayoutList,
   Lightbulb,
+  Loader2,
   Menu,
   Package,
   PanelRight,
@@ -32,13 +35,19 @@ import {
   createBackup,
   createGroup,
   deleteGroup,
+  dismissJunkGroup,
   fetchBackups,
+  fetchDuplicates,
   fetchFileOps,
   fetchFolders,
   fetchItem,
   fetchItems,
+  fetchJob,
+  fetchJobs,
+  fetchJunkCandidates,
   fetchOrganizeSuggestions,
   fetchState,
+  fetchTrash,
   forgetItems,
   formatBytes,
   moveItems,
@@ -50,18 +59,28 @@ import {
   restoreDb,
   setItemFavorite,
   skipOrganizeSuggestion,
+  startEmptyTrashJob,
+  startMoveJob,
+  startResolveDuplicatesJob,
+  startRestoreJob,
+  startTrashJob,
   triggerScan,
   undoFileOp,
   type AppState,
   type BackupsResponse,
   type BucketCount,
+  type DuplicateGroup,
+  type DuplicatesResponse,
   type FileOp,
   type FolderInfo,
   type GroupType,
   type Item,
   type ItemQuery,
+  type JobInfo,
+  type JunkGroup,
   type OrganizeSuggestion,
   type PatchPayload,
+  type TrashResponse,
   type ViewMode,
 } from "./api.ts";
 import { GroupBanner, GroupsDirectory } from "./GroupsView.tsx";
@@ -73,28 +92,21 @@ import { CleanupView } from "./CleanupView.tsx";
 import { DuplicatesView } from "./DuplicatesView.tsx";
 import { TrashPanel } from "./TrashPanel.tsx";
 import {
-  dismissJunkGroup,
-  emptyTrash,
-  fetchDuplicates,
-  fetchJunkCandidates,
-  fetchTrash,
-  resolveDuplicates,
-  restoreTrash,
-  trashItems,
-  type DuplicateGroup,
-  type DuplicatesResponse,
-  type JunkGroup,
-  type TrashResponse,
-} from "./api.ts";
-import {
   enterSelectModeWithItem,
-  makeTrashUndoToast,
   resolveNextSelectionAfterDelete,
   selectAllVisible,
   summarizeTrashTargets,
   toggleSelectedId,
-  type TrashUndoToast,
 } from "./selectionHelpers.ts";
+import {
+  buildJobToast,
+  clearPendingIds,
+  formatElapsed,
+  mergePendingIds,
+  pickRecoverableJobs,
+  shouldShowJobProgress,
+  type JobFailureLike,
+} from "./jobHelpers.ts";
 import { getProtectedFolderReasonClient, requiresTypedFolderConfirm } from "./uploadHelpers.ts";
 import { UploadView } from "./UploadView.tsx";
 import { mergeUpdatedItems, resolveInspectorNav, type InspectorPin } from "./inspectorSession.ts";
@@ -212,8 +224,10 @@ export default function App() {
     subtitle: string;
     paths: string[];
     extraCount: number;
+    key: string;
     payload: { keep_id: string; trash_ids: string[] }[];
   } | null>(null);
+  const [dupsResolvingKey, setDupsResolvingKey] = useState<string | null>(null);
   const [trashFolderModal, setTrashFolderModal] = useState<FolderInfo | null>(null);
   const [trashFolderTypedName, setTrashFolderTypedName] = useState("");
   const [trashFolderBusy, setTrashFolderBusy] = useState(false);
@@ -226,7 +240,27 @@ export default function App() {
     onAfterTrash?: () => void;
   } | null>(null);
   const [trashBusy, setTrashBusy] = useState(false);
-  const [undoToast, setUndoToast] = useState<TrashUndoToast | null>(null);
+  const [pendingItemIds, setPendingItemIds] = useState<Set<string>>(() => new Set());
+  const [activeJob, setActiveJob] = useState<JobInfo | null>(null);
+  const [jobNowMs, setJobNowMs] = useState<number>(() => Date.now());
+  const [statusToast, setStatusToast] = useState<{
+    id: string;
+    tone: "success" | "partial" | "error";
+    message: string;
+    batchId?: string;
+    failed?: JobFailureLike[];
+    onRetry?: () => void;
+    expiresAt?: number;
+  } | null>(null);
+  const [partialFailuresModal, setPartialFailuresModal] = useState<{
+    title: string;
+    failures: JobFailureLike[];
+  } | null>(null);
+  const [bulkTagBusy, setBulkTagBusy] = useState(false);
+  const [bulkGroupBusy, setBulkGroupBusy] = useState(false);
+  const [bulkFavBusy, setBulkFavBusy] = useState(false);
+  const [bulkReviewBusy, setBulkReviewBusy] = useState<"" | "reviewed" | "deferred">("");
+  const [groupMoveBusy, setGroupMoveBusy] = useState(false);
   const [batchTagOpen, setBatchTagOpen] = useState(false);
   const [batchTagInput, setBatchTagInput] = useState("");
   const [batchGroupOpen, setBatchGroupOpen] = useState(false);
@@ -239,6 +273,7 @@ export default function App() {
   const [trashPanelBusy, setTrashPanelBusy] = useState(false);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressFiredRef = useRef(false);
+  const seenJobIdsRef = useRef<Set<string>>(new Set());
 
   const navItems = useMemo(() => {
     if (!appState?.write_enabled) return NAV_ITEMS;
@@ -324,11 +359,18 @@ export default function App() {
   }, [query.group_id, appState?.write_enabled, foldersRefreshKey]);
 
   useEffect(() => {
-    if (!undoToast) return;
-    const ms = Math.max(0, undoToast.expiresAt - Date.now());
-    const id = window.setTimeout(() => setUndoToast(null), ms);
+    if (!statusToast || !statusToast.expiresAt) return;
+    const ms = Math.max(0, statusToast.expiresAt - Date.now());
+    const id = window.setTimeout(() => setStatusToast(null), ms);
     return () => window.clearTimeout(id);
-  }, [undoToast]);
+  }, [statusToast]);
+
+  useEffect(() => {
+    if (!activeJob) return;
+    setJobNowMs(Date.now());
+    const t = window.setInterval(() => setJobNowMs(Date.now()), 250);
+    return () => window.clearInterval(t);
+  }, [activeJob]);
 
   const loadData = useCallback(async (q: ItemQuery, quiet = false) => {
     if (!quiet) setLoading(true);
@@ -377,6 +419,85 @@ export default function App() {
     }, 900);
     return () => clearInterval(id);
   }, [appState?.scanning, query, loadData]);
+
+  const presentJobToast = useCallback(
+    (job: JobInfo, retryFn?: () => void) => {
+      const desc = buildJobToast(job);
+      setStatusToast({
+        id: job.id,
+        tone: desc.tone,
+        message: desc.message,
+        batchId: desc.batchId,
+        failed: desc.failed.length > 0 ? desc.failed : undefined,
+        onRetry: desc.tone === "error" ? retryFn : undefined,
+        expiresAt: desc.tone === "success" ? Date.now() + 10_000 : undefined,
+      });
+    },
+    []
+  );
+
+  const pollJobUntilDone = useCallback(
+    async (
+      initialJob: JobInfo,
+      affectedIds: string[] = initialJob.item_ids ?? [],
+      retryFn?: () => void
+    ): Promise<JobInfo> => {
+      seenJobIdsRef.current.add(initialJob.id);
+      if (affectedIds.length > 0) {
+        setPendingItemIds((prev) => mergePendingIds(prev, affectedIds));
+      }
+      setActiveJob(initialJob);
+      let latest = initialJob;
+      try {
+        while (latest.status === "running") {
+          await new Promise((r) => setTimeout(r, 450));
+          latest = await fetchJob(latest.id);
+          setActiveJob(latest);
+        }
+        return latest;
+      } finally {
+        setActiveJob(null);
+        if (affectedIds.length > 0) {
+          setPendingItemIds((prev) => clearPendingIds(prev, affectedIds));
+        }
+        void retryFn;
+      }
+    },
+    []
+  );
+
+  const didCheckJobsRef = useRef(false);
+  useEffect(() => {
+    if (!appState?.write_enabled || didCheckJobsRef.current) return;
+    didCheckJobsRef.current = true;
+    void fetchJobs(10)
+      .then(async (res) => {
+        const { running, recentFinished } = pickRecoverableJobs(
+          res.jobs,
+          Date.now() / 1000,
+          seenJobIdsRef.current
+        );
+        if (running) {
+          try {
+            const done = await pollJobUntilDone(running, running.item_ids ?? []);
+            presentJobToast(done);
+            setFoldersRefreshKey((k) => k + 1);
+            await loadData(query, true);
+            if (done.kind === "trash" || done.kind === "trash_folder" || done.kind === "duplicates_resolve") {
+              void refreshTrash();
+              void refreshJunk();
+              void refreshDuplicates();
+            }
+          } catch {
+            // Polling failure during recovery shouldn't break app load
+          }
+        } else if (recentFinished) {
+          seenJobIdsRef.current.add(recentFinished.id);
+          presentJobToast(recentFinished);
+        }
+      })
+      .catch(() => {});
+  }, [appState?.write_enabled, pollJobUntilDone, presentJobToast, loadData, query, refreshTrash, refreshJunk, refreshDuplicates]);
 
   const { activeItem, prevId, nextId, anchorIndex } = useMemo(
     () =>
@@ -430,6 +551,7 @@ export default function App() {
 
   const handlePatch = useCallback(
     async (payload: PatchPayload) => {
+      setPendingItemIds((prev) => mergePendingIds(prev, payload.ids));
       try {
         const res = await patchItems(payload);
         if (inspectorOpen && activeItem && payload.ids.includes(activeItem.id)) {
@@ -438,8 +560,40 @@ export default function App() {
         } else {
           await loadData(query, true);
         }
+        const okCount = res.items.length;
+        const failedList: JobFailureLike[] = (res.failed ?? []).map((f) => ({
+          id: f.id,
+          path: f.id,
+          error: f.error,
+        }));
+        if (failedList.length > 0) {
+          setStatusToast({
+            id: `patch-${Date.now()}`,
+            tone: okCount > 0 ? "partial" : "error",
+            message:
+              okCount > 0
+                ? `Updated ${okCount} of ${okCount + failedList.length} items; ${failedList.length} failed`
+                : `Failed to update ${failedList.length} ${failedList.length === 1 ? "item" : "items"}`,
+            failed: failedList,
+          });
+        } else if (payload.ids.length > 1) {
+          setStatusToast({
+            id: `patch-${Date.now()}`,
+            tone: "success",
+            message: `Updated ${okCount} ${okCount === 1 ? "item" : "items"}`,
+            expiresAt: Date.now() + 8000,
+          });
+        }
       } catch (e) {
-        setError(e instanceof Error ? e.message : "Failed to save changes");
+        const msg = e instanceof Error ? e.message : "Failed to save changes";
+        setStatusToast({
+          id: `patch-err-${Date.now()}`,
+          tone: "error",
+          message: msg,
+          onRetry: () => void handlePatch(payload),
+        });
+      } finally {
+        setPendingItemIds((prev) => clearPendingIds(prev, payload.ids));
       }
     },
     [inspectorOpen, activeItem, pinInspectedItem, query, loadData]
@@ -458,7 +612,12 @@ export default function App() {
         }
       } catch (e) {
         setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, favorite: item.favorite } : it)));
-        setError(e instanceof Error ? e.message : "Failed to update favorite");
+        setStatusToast({
+          id: `fav-err-${Date.now()}`,
+          tone: "error",
+          message: e instanceof Error ? e.message : "Failed to update favorite",
+          onRetry: () => void handleToggleFavorite(item),
+        });
       }
     },
     [inspectorOpen, activeItem, pinInspectedItem, query, loadData]
@@ -515,6 +674,7 @@ export default function App() {
 
   const handleAddGroupItems = useCallback(
     async (groupId: string, itemIds: string[], role = "") => {
+      setPendingItemIds((prev) => mergePendingIds(prev, itemIds));
       try {
         const groupRes = await addGroupItems(groupId, itemIds, role);
         if (groupRes.suggested_move && groupRes.suggested_move.item_ids.length > 0) {
@@ -530,8 +690,31 @@ export default function App() {
         } else {
           await loadData(query, true);
         }
+        const okCount = Math.max(0, itemIds.length - (groupRes.failed?.length ?? 0));
+        if ((groupRes.failed?.length ?? 0) > 0) {
+          setStatusToast({
+            id: `grp-${Date.now()}`,
+            tone: okCount > 0 ? "partial" : "error",
+            message: `Added ${okCount} of ${itemIds.length} items to ${groupRes.name}; ${groupRes.failed!.length} failed`,
+            failed: groupRes.failed!.map((f) => ({ id: f.id, path: f.id, error: f.error })),
+          });
+        } else if (itemIds.length > 1) {
+          setStatusToast({
+            id: `grp-${Date.now()}`,
+            tone: "success",
+            message: `Added ${itemIds.length} items to ${groupRes.name}`,
+            expiresAt: Date.now() + 8000,
+          });
+        }
       } catch (e) {
-        setError(e instanceof Error ? e.message : "Failed to add to group");
+        setStatusToast({
+          id: `grp-err-${Date.now()}`,
+          tone: "error",
+          message: e instanceof Error ? e.message : "Failed to add to group",
+          onRetry: () => void handleAddGroupItems(groupId, itemIds, role),
+        });
+      } finally {
+        setPendingItemIds((prev) => clearPendingIds(prev, itemIds));
       }
     },
     [inspectorOpen, activeItem, pinInspectedItem, query, loadData]
@@ -547,35 +730,54 @@ export default function App() {
     }
   }, []);
 
-  const handleMoveSuccess = useCallback(
-    async (movedItems: Item[]) => {
-      if (inspectorOpen && activeItem) {
-        const updated = movedItems.find((m) => m.id === activeItem.id);
-        if (updated) {
-          pinInspectedItem(updated, movedItems);
-        }
+  const executeMoveJob = useCallback(
+    async (itemIds: string[], folder: string, newSubfolder = "") => {
+      const startRes = await startMoveJob(itemIds, folder, newSubfolder);
+      const doneJob = await pollJobUntilDone(startRes.job, itemIds);
+      const movedIds = doneJob.result.moved_ids ?? [];
+      if (inspectorOpen && activeItem && movedIds.includes(activeItem.id)) {
+        const updated = await fetchItem(activeItem.id).catch(() => null);
+        if (updated) pinInspectedItem(updated);
       }
+      setFoldersRefreshKey((k) => k + 1);
       await loadData(query, true);
       if (query.view === "inbox" && appState?.write_enabled) {
         void refreshOrganize();
       }
+      presentJobToast(doneJob, () => void executeMoveJob(itemIds, folder, newSubfolder));
+      if (doneJob.status === "failed") {
+        throw new Error(doneJob.error || "Failed to move items");
+      }
     },
-    [inspectorOpen, activeItem, pinInspectedItem, loadData, query, appState?.write_enabled, refreshOrganize]
+    [pollJobUntilDone, inspectorOpen, activeItem, pinInspectedItem, loadData, query, appState?.write_enabled, refreshOrganize, presentJobToast]
   );
 
   const handleApproveOrganize = useCallback(
     async (sug: OrganizeSuggestion) => {
       if (!sug.suggested_folder) return;
       setOrgBusyId(sug.item.id);
+      setPendingItemIds((prev) => mergePendingIds(prev, [sug.item.id]));
       try {
         await moveItems([sug.item.id], sug.suggested_folder);
         if (sug.suggested_tags.length > 0) {
           await patchItems({ ids: [sug.item.id], add_tags: sug.suggested_tags });
         }
         await Promise.all([refreshOrganize(), loadData(query, true)]);
+        setStatusToast({
+          id: `org-${Date.now()}`,
+          tone: "success",
+          message: `Moved ${sug.item.title} to ${sug.suggested_folder}`,
+          expiresAt: Date.now() + 8000,
+        });
       } catch (e) {
-        setError(e instanceof Error ? e.message : "Failed to move suggested item");
+        setStatusToast({
+          id: `org-err-${Date.now()}`,
+          tone: "error",
+          message: e instanceof Error ? e.message : "Failed to move suggested item",
+          onRetry: () => void handleApproveOrganize(sug),
+        });
       } finally {
+        setPendingItemIds((prev) => clearPendingIds(prev, [sug.item.id]));
         setOrgBusyId(null);
       }
     },
@@ -676,36 +878,44 @@ export default function App() {
     [appState?.trash_dir]
   );
 
+  const runFolderTrash = useCallback(
+    async (f: FolderInfo) => {
+      setTrashFolderBusy(true);
+      try {
+        const startRes = await startTrashJob({ folder: f.path, kind: "trash_folder" });
+        const doneJob = await pollJobUntilDone(startRes.job, startRes.job.item_ids ?? []);
+        setTrashFolderModal(null);
+        setTrashFolderTypedName("");
+        setFoldersRefreshKey((k) => k + 1);
+        await loadData(query, true);
+        if (appState?.write_enabled && query.view === "inbox") {
+          void refreshJunk();
+          void refreshOrganize();
+          void refreshDuplicates();
+        }
+        presentJobToast(doneJob, () => void runFolderTrash(f));
+      } catch (e) {
+        setTrashFolderModal(null);
+        setStatusToast({
+          id: `ftrash-err-${Date.now()}`,
+          tone: "error",
+          message: e instanceof Error ? e.message : `Failed to move folder ${f.path} to Trash`,
+          onRetry: () => void runFolderTrash(f),
+        });
+      } finally {
+        setTrashFolderBusy(false);
+      }
+    },
+    [pollJobUntilDone, loadData, query, appState?.write_enabled, refreshJunk, refreshOrganize, refreshDuplicates, presentJobToast]
+  );
+
   const confirmTrashFolder = useCallback(async () => {
-    if (!trashFolderModal) return;
-    const f = trashFolderModal;
-    setTrashFolderBusy(true);
-    try {
-      const res = await trashItems({ folder: f.path });
-      setTrashFolderModal(null);
-      setTrashFolderTypedName("");
-      if (res.failed.length > 0) {
-        setError(`Moved ${res.trashed.length} files from ${f.path} to Trash; ${res.failed.length} failed.`);
-      }
-      if (res.trashed.length > 0) {
-        setUndoToast(makeTrashUndoToast(res.batch_id, res.trashed.length));
-      }
-      setFoldersRefreshKey((k) => k + 1);
-      await loadData(query, true);
-      if (appState?.write_enabled && query.view === "inbox") {
-        void refreshJunk();
-        void refreshOrganize();
-        void refreshDuplicates();
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to trash folder");
-    } finally {
-      setTrashFolderBusy(false);
-    }
-  }, [trashFolderModal, loadData, query, appState?.write_enabled, refreshJunk, refreshOrganize, refreshDuplicates]);
+    if (!trashFolderModal || trashFolderBusy) return;
+    await runFolderTrash(trashFolderModal);
+  }, [trashFolderModal, trashFolderBusy, runFolderTrash]);
 
   const openResolveGroupConfirm = useCallback(
-    (_group: DuplicateGroup, keepItem: Item, redundant: Item[]) => {
+    (group: DuplicateGroup, keepItem: Item, redundant: Item[]) => {
       if (redundant.length === 0) return;
       const totalBytes = redundant.reduce((acc, it) => acc + (it.size || 0), 0);
       setDupResolveConfirm({
@@ -713,6 +923,7 @@ export default function App() {
         subtitle: `Keeping ${keepItem.rel_path}. Tags, groups, and favorite status from trashed copies will merge onto the kept copy and reverse if you Undo.`,
         paths: redundant.slice(0, 6).map((it) => it.rel_path),
         extraCount: Math.max(0, redundant.length - 6),
+        key: group.hash,
         payload: [{ keep_id: keepItem.id, trash_ids: redundant.map((it) => it.id) }],
       });
     },
@@ -736,104 +947,137 @@ export default function App() {
         "Every group keeps its Suggested keep copy, merges tags/groups/favorites onto it, and moves the other copies to Trash in one undoable batch.",
       paths: allPaths.slice(0, 6),
       extraCount: Math.max(0, allPaths.length - 6),
+      key: "all",
       payload,
     });
   }, []);
 
-  const confirmResolveDuplicates = useCallback(async () => {
-    if (!dupResolveConfirm) return;
-    setDupsBusy(true);
-    try {
-      const res = await resolveDuplicates(dupResolveConfirm.payload);
-      setDupResolveConfirm(null);
-      setDupPickModal(null);
-      if (res.failed.length > 0) {
-        setError(`Moved ${res.trashed.length} duplicates to Trash; ${res.failed.length} failed.`);
-      }
-      if (res.trashed.length > 0) {
-        setUndoToast(makeTrashUndoToast(res.batch_id, res.trashed.length));
-      }
-      setFoldersRefreshKey((k) => k + 1);
-      await Promise.all([loadData(query, true), refreshDuplicates()]);
-      if (appState?.write_enabled && query.view === "inbox") {
-        void refreshJunk();
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to resolve duplicates");
-    } finally {
-      setDupsBusy(false);
-    }
-  }, [dupResolveConfirm, loadData, query, refreshDuplicates, appState?.write_enabled, refreshJunk]);
-
-  const confirmTrash = useCallback(async () => {
-    if (!trashModalTargets) return;
-    const { items: targets, advanceInspector, onAfterTrash } = trashModalTargets;
-    const targetAfter = advanceInspector ? resolveNextSelectionAfterDelete(prevId, nextId) : null;
-    setTrashBusy(true);
-    try {
-      const res = await trashItems({ item_ids: targets.map((t) => t.id) });
-      const trashedSet = new Set(res.trashed.map((t) => t.item_id));
-      if (res.failed.length > 0) {
-        const firstReason = res.failed[0]?.error || "unknown error";
-        setError(
-          `Moved ${res.trashed.length} ${res.trashed.length === 1 ? "item" : "items"} to Trash; ${res.failed.length} failed (${firstReason}).`
-        );
-      }
-      setTrashModalTargets(null);
-      setPickSubsetGroup(null);
-      if (res.trashed.length > 0) {
-        setUndoToast(makeTrashUndoToast(res.batch_id, res.trashed.length));
-        if (advanceInspector && activeItem && trashedSet.has(activeItem.id)) {
-          setPinnedSession(null);
-          if (targetAfter && !trashedSet.has(targetAfter)) {
-            setSelectedIds([targetAfter]);
-            setInspectorOpen(true);
-          } else {
-            setInspectorOpen(false);
-            setSelectedIds([]);
-          }
-        } else {
-          setSelectedIds((prev) => prev.filter((id) => !trashedSet.has(id)));
+  const runDuplicatesResolve = useCallback(
+    async (key: string, payload: { keep_id: string; trash_ids: string[] }[]) => {
+      const targetIds = payload.flatMap((p) => p.trash_ids);
+      setDupsBusy(true);
+      setDupsResolvingKey(key);
+      setPendingItemIds((prev) => mergePendingIds(prev, targetIds));
+      try {
+        const startRes = await startResolveDuplicatesJob(payload);
+        const doneJob = await pollJobUntilDone(startRes.job, targetIds);
+        setDupResolveConfirm(null);
+        setDupPickModal(null);
+        setFoldersRefreshKey((k) => k + 1);
+        await Promise.all([loadData(query, true), refreshDuplicates()]);
+        if (appState?.write_enabled && query.view === "inbox") {
+          void refreshJunk();
         }
+        presentJobToast(doneJob, () => void runDuplicatesResolve(key, payload));
+      } catch (e) {
+        setDupResolveConfirm(null);
+        setStatusToast({
+          id: `dup-err-${Date.now()}`,
+          tone: "error",
+          message: e instanceof Error ? e.message : "Failed to resolve duplicates",
+          onRetry: () => void runDuplicatesResolve(key, payload),
+        });
+      } finally {
+        setPendingItemIds((prev) => clearPendingIds(prev, targetIds));
+        setDupsBusy(false);
+        setDupsResolvingKey(null);
       }
-      setFoldersRefreshKey((k) => k + 1);
-      onAfterTrash?.();
-      await loadData(query, true);
-      if (appState?.write_enabled && query.view === "inbox") {
-        void refreshJunk();
-        void refreshOrganize();
-        void refreshDuplicates();
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to move items to Trash");
-    } finally {
-      setTrashBusy(false);
-    }
-  }, [trashModalTargets, prevId, nextId, activeItem, loadData, query, appState?.write_enabled, refreshJunk, refreshOrganize, refreshDuplicates]);
+    },
+    [pollJobUntilDone, loadData, query, refreshDuplicates, appState?.write_enabled, refreshJunk, presentJobToast]
+  );
 
-  const handleUndoTrashToast = useCallback(async () => {
-    if (!undoToast) return;
-    const batchId = undoToast.batchId;
-    setUndoToast(null);
-    try {
-      const res = await restoreTrash({ batch_id: batchId });
-      if (res.failed.length > 0) {
-        setError(`Restored ${res.restored.length} items; ${res.failed.length} failed.`);
-      }
-      setFoldersRefreshKey((k) => k + 1);
-      await loadData(query, true);
-      if (appState?.write_enabled) {
-        void refreshTrash();
-        if (query.view === "inbox") {
+  const confirmResolveDuplicates = useCallback(async () => {
+    if (!dupResolveConfirm || dupsBusy) return;
+    await runDuplicatesResolve(dupResolveConfirm.key, dupResolveConfirm.payload);
+  }, [dupResolveConfirm, dupsBusy, runDuplicatesResolve]);
+
+  const runTrashExecution = useCallback(
+    async (targets: Item[], advanceInspector = false, onAfterTrash?: () => void) => {
+      const targetAfter = advanceInspector ? resolveNextSelectionAfterDelete(prevId, nextId) : null;
+      const targetIds = targets.map((t) => t.id);
+      setTrashBusy(true);
+      setPendingItemIds((prev) => mergePendingIds(prev, targetIds));
+      try {
+        const startRes = await startTrashJob({ item_ids: targetIds });
+        const doneJob = await pollJobUntilDone(startRes.job, targetIds);
+        const trashedSet = new Set(doneJob.result.trashed_item_ids ?? []);
+        setTrashModalTargets(null);
+        setPickSubsetGroup(null);
+        if (trashedSet.size > 0) {
+          if (advanceInspector && activeItem && trashedSet.has(activeItem.id)) {
+            setPinnedSession(null);
+            if (targetAfter && !trashedSet.has(targetAfter)) {
+              setSelectedIds([targetAfter]);
+              setInspectorOpen(true);
+            } else {
+              setInspectorOpen(false);
+              setSelectedIds([]);
+            }
+          } else {
+            setSelectedIds((prev) => prev.filter((id) => !trashedSet.has(id)));
+          }
+        }
+        setFoldersRefreshKey((k) => k + 1);
+        onAfterTrash?.();
+        await loadData(query, true);
+        if (appState?.write_enabled && query.view === "inbox") {
           void refreshJunk();
           void refreshOrganize();
           void refreshDuplicates();
         }
+        presentJobToast(doneJob, () => void runTrashExecution(targets, advanceInspector, onAfterTrash));
+      } catch (e) {
+        setTrashModalTargets(null);
+        setStatusToast({
+          id: `trash-err-${Date.now()}`,
+          tone: "error",
+          message: e instanceof Error ? e.message : "Failed to move items to Trash",
+          onRetry: () => void runTrashExecution(targets, advanceInspector, onAfterTrash),
+        });
+      } finally {
+        setPendingItemIds((prev) => clearPendingIds(prev, targetIds));
+        setTrashBusy(false);
       }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to undo Trash");
-    }
-  }, [undoToast, loadData, query, appState?.write_enabled, refreshTrash, refreshJunk, refreshOrganize, refreshDuplicates]);
+    },
+    [prevId, nextId, activeItem, pollJobUntilDone, loadData, query, appState?.write_enabled, refreshJunk, refreshOrganize, refreshDuplicates, presentJobToast]
+  );
+
+  const confirmTrash = useCallback(async () => {
+    if (!trashModalTargets || trashBusy) return;
+    const { items: targets, advanceInspector, onAfterTrash } = trashModalTargets;
+    await runTrashExecution(targets, advanceInspector, onAfterTrash);
+  }, [trashModalTargets, trashBusy, runTrashExecution]);
+
+  const handleUndoTrashToast = useCallback(
+    async (explicitBatchId?: string) => {
+      const batchId = explicitBatchId || statusToast?.batchId;
+      if (!batchId) return;
+      setStatusToast(null);
+      try {
+        const startRes = await startRestoreJob({ batch_id: batchId });
+        const doneJob = await pollJobUntilDone(startRes.job, []);
+        setFoldersRefreshKey((k) => k + 1);
+        await loadData(query, true);
+        if (appState?.write_enabled) {
+          void refreshTrash();
+          if (query.view === "inbox") {
+            void refreshJunk();
+            void refreshOrganize();
+            void refreshDuplicates();
+          }
+        }
+        presentJobToast(doneJob, () => void handleUndoTrashToast(batchId));
+      } catch (e) {
+        setStatusToast({
+          id: `undo-err-${Date.now()}`,
+          tone: "error",
+          message: e instanceof Error ? e.message : "Failed to undo Trash",
+          onRetry: () => void handleUndoTrashToast(batchId),
+        });
+      }
+    },
+    [statusToast?.batchId, pollJobUntilDone, loadData, query, appState?.write_enabled, refreshTrash, refreshJunk, refreshOrganize, refreshDuplicates, presentJobToast]
+  );
 
   const handleDismissJunk = useCallback(
     async (group: JunkGroup) => {
@@ -864,10 +1108,8 @@ export default function App() {
       setTrashPanelBusy(true);
       setTrashError(null);
       try {
-        const res = await restoreTrash(payload);
-        if (res.failed.length > 0) {
-          setTrashError(`Restored ${res.restored.length}; ${res.failed.length} failed.`);
-        }
+        const startRes = await startRestoreJob(payload);
+        const doneJob = await pollJobUntilDone(startRes.job, []);
         setFoldersRefreshKey((k) => k + 1);
         await Promise.all([refreshTrash(), loadData(query, true)]);
         if (appState?.write_enabled) {
@@ -877,13 +1119,24 @@ export default function App() {
             void refreshDuplicates();
           }
         }
+        if (doneJob.status === "failed" || doneJob.status === "partial") {
+          setTrashError(doneJob.error || `${doneJob.result.failed?.length ?? 0} failed`);
+        }
+        presentJobToast(doneJob, () => void handleRestoreTrash(payload));
       } catch (e) {
-        setTrashError(e instanceof Error ? e.message : "Failed to restore from Trash");
+        const msg = e instanceof Error ? e.message : "Failed to restore from Trash";
+        setTrashError(msg);
+        setStatusToast({
+          id: `rest-err-${Date.now()}`,
+          tone: "error",
+          message: msg,
+          onRetry: () => void handleRestoreTrash(payload),
+        });
       } finally {
         setTrashPanelBusy(false);
       }
     },
-    [refreshTrash, loadData, query, appState?.write_enabled, refreshJunk, refreshDuplicates]
+    [pollJobUntilDone, refreshTrash, loadData, query, appState?.write_enabled, refreshJunk, refreshDuplicates, presentJobToast]
   );
 
   const handleEmptyTrash = useCallback(
@@ -891,21 +1144,30 @@ export default function App() {
       setTrashPanelBusy(true);
       setTrashError(null);
       try {
-        const res = await emptyTrash(payload);
-        if (res.failed.length > 0) {
-          setTrashError(`Purged ${res.purged.length}; ${res.failed.length} failed.`);
-        }
+        const startRes = await startEmptyTrashJob(payload);
+        const doneJob = await pollJobUntilDone(startRes.job, []);
         await Promise.all([refreshTrash(), loadData(query, true)]);
         if (appState?.write_enabled) {
           void fetchFileOps(40).then((r) => setFileOps(r.ops)).catch(() => {});
         }
+        if (doneJob.status === "failed" || doneJob.status === "partial") {
+          setTrashError(doneJob.error || `${doneJob.result.failed?.length ?? 0} failed`);
+        }
+        presentJobToast(doneJob, () => void handleEmptyTrash(payload));
       } catch (e) {
-        setTrashError(e instanceof Error ? e.message : "Failed to empty Trash");
+        const msg = e instanceof Error ? e.message : "Failed to empty Trash";
+        setTrashError(msg);
+        setStatusToast({
+          id: `empty-err-${Date.now()}`,
+          tone: "error",
+          message: msg,
+          onRetry: () => void handleEmptyTrash(payload),
+        });
       } finally {
         setTrashPanelBusy(false);
       }
     },
-    [refreshTrash, loadData, query, appState?.write_enabled]
+    [pollJobUntilDone, refreshTrash, loadData, query, appState?.write_enabled, presentJobToast]
   );
 
   const handleRemoveGroupItems = useCallback(
@@ -1084,10 +1346,11 @@ export default function App() {
   }
 
   function handleBulkFavorite() {
-    if (selectedIds.length === 0) return;
+    if (selectedIds.length === 0 || bulkFavBusy) return;
     const selectedItems = items.filter((it) => selectedIds.includes(it.id));
     const allFav = selectedItems.length > 0 && selectedItems.every((it) => it.favorite);
-    void handlePatch({ ids: selectedIds, favorite: !allFav });
+    setBulkFavBusy(true);
+    void handlePatch({ ids: selectedIds, favorite: !allFav }).finally(() => setBulkFavBusy(false));
   }
 
   function clearFilters() {
@@ -1863,21 +2126,26 @@ export default function App() {
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
+                aria-busy={groupMoveBusy}
+                disabled={groupMoveBusy}
                 onClick={() => {
                   const p = groupMovePrompt;
-                  setGroupMovePrompt(null);
-                  void moveItems(p.itemIds, p.folder)
-                    .then((res) => handleMoveSuccess(res.items))
-                    .catch((e) => setError(e instanceof Error ? e.message : "Failed to move"));
+                  setGroupMoveBusy(true);
+                  void executeMoveJob(p.itemIds, p.folder)
+                    .then(() => setGroupMovePrompt(null))
+                    .catch(() => {})
+                    .finally(() => setGroupMoveBusy(false));
                 }}
-                className="min-h-[36px] rounded bg-amber-500 px-3 py-1 text-xs font-medium text-zinc-950 hover:bg-amber-400"
+                className="min-h-[36px] inline-flex items-center gap-1.5 rounded bg-amber-500 px-3 py-1 text-xs font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-60"
               >
-                Move there
+                {groupMoveBusy && <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />}
+                {groupMoveBusy ? "Moving…" : "Move there"}
               </button>
               <button
                 type="button"
+                disabled={groupMoveBusy}
                 onClick={() => setGroupMovePrompt(null)}
-                className="min-h-[36px] rounded bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-700"
+                className="min-h-[36px] rounded bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-700 disabled:opacity-40"
               >
                 Keep here
               </button>
@@ -1973,6 +2241,8 @@ export default function App() {
               data={dupsData}
               loading={dupsLoading}
               busy={dupsBusy}
+              resolvingKey={dupsResolvingKey}
+              pendingItemIds={pendingItemIds}
               onResolveGroup={openResolveGroupConfirm}
               onPickGroup={(group, keepItem) =>
                 setDupPickModal({
@@ -1994,6 +2264,7 @@ export default function App() {
               loading={junkLoading}
               dismissedCount={junkDismissed}
               busyKey={junkBusyKey}
+              pendingItemIds={pendingItemIds}
               onTrashGroup={(group) => requestTrash(group.items, false, group.label, () => void refreshJunk())}
               onPickSome={(group) => {
                 setPickSubsetGroup(group);
@@ -2123,14 +2394,17 @@ export default function App() {
                 >
                   {items.map((item) => {
                     const selected = selectedIds.includes(item.id);
+                    const isPending = pendingItemIds.has(item.id);
                     const imgUrl = previewImageUrl(item, "s");
                     return (
                       <div
                         key={item.id}
-                        className={`asset-tile group relative rounded-lg overflow-hidden bg-zinc-900 border transition-colors ${
-                          selected
-                            ? "border-amber-500 ring-1 ring-amber-500"
-                            : "border-zinc-800/90 hover:border-zinc-700"
+                        className={`asset-tile group relative rounded-lg overflow-hidden bg-zinc-900 border transition-all ${
+                          isPending
+                            ? "opacity-55 border-zinc-800"
+                            : selected
+                              ? "border-amber-500 ring-1 ring-amber-500"
+                              : "border-zinc-800/90 hover:border-zinc-700"
                         }`}
                       >
                         <button
@@ -2160,6 +2434,15 @@ export default function App() {
                                   {item.ext || "file"}
                                 </span>
                               </div>
+                            )}
+
+                            {isPending && (
+                              <span
+                                aria-label="Updating item"
+                                className="absolute inset-0 z-10 flex items-center justify-center bg-zinc-950/60"
+                              >
+                                <Loader2 className="w-5 h-5 animate-spin motion-reduce:animate-none text-amber-400" />
+                              </span>
                             )}
 
                             {(selectMode || selected) && (
@@ -2218,6 +2501,7 @@ export default function App() {
                 <div className="rounded-lg border border-zinc-800 overflow-hidden divide-y divide-zinc-800/80">
                   {items.map((item) => {
                     const selected = selectedIds.includes(item.id);
+                    const isPending = pendingItemIds.has(item.id);
                     const imgUrl = previewImageUrl(item, "s");
                     return (
                       <button
@@ -2228,8 +2512,12 @@ export default function App() {
                         onPointerMove={cancelCardLongPress}
                         onPointerUp={cancelCardLongPress}
                         onPointerCancel={cancelCardLongPress}
-                        className={`w-full flex items-center gap-3 px-3 py-2 text-left select-none transition-colors ${
-                          selected ? "bg-amber-500/10" : "bg-zinc-900/40 hover:bg-zinc-900"
+                        className={`w-full flex items-center gap-3 px-3 py-2 text-left select-none transition-all ${
+                          isPending
+                            ? "opacity-55 bg-zinc-900/60"
+                            : selected
+                              ? "bg-amber-500/10"
+                              : "bg-zinc-900/40 hover:bg-zinc-900"
                         }`}
                       >
                         {(selectMode || selected) && (
@@ -2243,11 +2531,16 @@ export default function App() {
                             <Check className="w-3 h-3" strokeWidth={3} />
                           </span>
                         )}
-                        <div className="w-11 h-9 rounded bg-zinc-800/70 flex items-center justify-center shrink-0 overflow-hidden p-0.5">
+                        <div className="relative w-11 h-9 rounded bg-zinc-800/70 flex items-center justify-center shrink-0 overflow-hidden p-0.5">
                           {imgUrl ? (
                             <img src={imgUrl} alt="" loading="lazy" className="max-w-full max-h-full object-contain" />
                           ) : (
                             <KindGlyph item={item} className="w-4 h-4 text-zinc-400" />
+                          )}
+                          {isPending && (
+                            <span className="absolute inset-0 flex items-center justify-center bg-zinc-950/70">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-amber-400" />
+                            </span>
                           )}
                         </div>
                         <div className="flex-1 min-w-0">
@@ -2300,6 +2593,7 @@ export default function App() {
             allTags={allTagNames}
             allGroups={appState?.groups ?? []}
             writeEnabled={Boolean(appState?.write_enabled)}
+            isPending={pendingItemIds.has(activeItem.id)}
             hasPrev={prevId !== null}
             hasNext={nextId !== null}
             onPrev={goPrev}
@@ -2329,6 +2623,7 @@ export default function App() {
               allTags={allTagNames}
               allGroups={appState?.groups ?? []}
               writeEnabled={Boolean(appState?.write_enabled)}
+              isPending={pendingItemIds.has(activeItem.id)}
               hasPrev={prevId !== null}
               hasNext={nextId !== null}
               onPrev={goPrev}
@@ -2399,50 +2694,75 @@ export default function App() {
 
           <button
             type="button"
+            aria-busy={bulkFavBusy}
+            disabled={bulkFavBusy}
             onClick={handleBulkFavorite}
-            className="rounded-md bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700 inline-flex items-center gap-1"
+            className="rounded-md bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700 inline-flex items-center gap-1 disabled:opacity-60"
           >
-            <Heart className="w-3.5 h-3.5 text-rose-400" />
-            Favorite
+            {bulkFavBusy ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-rose-400" />
+            ) : (
+              <Heart className="w-3.5 h-3.5 text-rose-400" />
+            )}
+            {bulkFavBusy ? "Updating…" : "Favorite"}
           </button>
 
           <button
             type="button"
-            onClick={() => void handlePatch({ ids: selectedIds, review: "reviewed" })}
-            className="rounded-md bg-amber-500 px-2.5 py-1 text-xs font-medium text-zinc-950 hover:bg-amber-400"
+            aria-busy={bulkReviewBusy === "reviewed"}
+            disabled={bulkReviewBusy !== ""}
+            onClick={() => {
+              setBulkReviewBusy("reviewed");
+              void handlePatch({ ids: selectedIds, review: "reviewed" }).finally(() => setBulkReviewBusy(""));
+            }}
+            className="rounded-md bg-amber-500 px-2.5 py-1 text-xs font-medium text-zinc-950 hover:bg-amber-400 inline-flex items-center gap-1 disabled:opacity-60"
           >
-            Mark reviewed
+            {bulkReviewBusy === "reviewed" && <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />}
+            {bulkReviewBusy === "reviewed" ? "Saving…" : "Mark reviewed"}
           </button>
           <button
             type="button"
-            onClick={() => void handlePatch({ ids: selectedIds, review: "deferred" })}
-            className="rounded-md bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+            aria-busy={bulkReviewBusy === "deferred"}
+            disabled={bulkReviewBusy !== ""}
+            onClick={() => {
+              setBulkReviewBusy("deferred");
+              void handlePatch({ ids: selectedIds, review: "deferred" }).finally(() => setBulkReviewBusy(""));
+            }}
+            className="rounded-md bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700 inline-flex items-center gap-1 disabled:opacity-60"
           >
-            Defer
+            {bulkReviewBusy === "deferred" && <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />}
+            {bulkReviewBusy === "deferred" ? "Saving…" : "Defer"}
           </button>
           {appState?.write_enabled && (
             <>
               <button
                 type="button"
+                disabled={trashBusy}
                 onClick={() => {
                   const targets = items.filter((it) => selectedIds.includes(it.id) && it.availability === "present");
                   if (targets.length > 0) void openMoveDialog(targets);
                 }}
-                className="rounded-md bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700 inline-flex items-center gap-1"
+                className="rounded-md bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700 inline-flex items-center gap-1 disabled:opacity-50"
               >
                 <FolderInput className="w-3.5 h-3.5 text-amber-400" />
                 Move…
               </button>
               <button
                 type="button"
+                aria-busy={trashBusy}
+                disabled={trashBusy}
                 onClick={() => {
                   const targets = items.filter((it) => selectedIds.includes(it.id) && it.availability === "present");
                   if (targets.length > 0) requestTrash(targets);
                 }}
-                className="rounded-md border border-red-500/40 bg-red-500/15 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-500/25 inline-flex items-center gap-1"
+                className="rounded-md border border-red-500/40 bg-red-500/15 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-500/25 inline-flex items-center gap-1 disabled:opacity-60"
               >
-                <Trash2 className="w-3.5 h-3.5 text-red-400" />
-                Delete
+                {trashBusy ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-red-300" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5 text-red-400" />
+                )}
+                {trashBusy ? "Moving…" : "Delete"}
               </button>
             </>
           )}
@@ -2470,26 +2790,34 @@ export default function App() {
         >
           <button
             type="button"
-            disabled={selectedIds.length === 0}
+            disabled={selectedIds.length === 0 || bulkTagBusy}
             onClick={() => {
               setBatchTagInput("");
               setBatchTagOpen(true);
             }}
             className="flex-1 min-w-0 flex flex-col items-center justify-center min-h-[48px] px-1 py-1.5 text-[10px] text-zinc-200 disabled:opacity-40"
           >
-            <Tag className="w-5 h-5 mb-0.5 shrink-0 text-amber-400" />
+            {bulkTagBusy ? (
+              <Loader2 className="w-5 h-5 mb-0.5 shrink-0 animate-spin motion-reduce:animate-none text-amber-400" />
+            ) : (
+              <Tag className="w-5 h-5 mb-0.5 shrink-0 text-amber-400" />
+            )}
             <span className="truncate max-w-full">Tag</span>
           </button>
           <button
             type="button"
-            disabled={selectedIds.length === 0}
+            disabled={selectedIds.length === 0 || bulkGroupBusy}
             onClick={() => {
               setBatchGroupNewName("");
               setBatchGroupOpen(true);
             }}
             className="flex-1 min-w-0 flex flex-col items-center justify-center min-h-[48px] px-1 py-1.5 text-[10px] text-zinc-200 disabled:opacity-40"
           >
-            <FolderPlus className="w-5 h-5 mb-0.5 shrink-0 text-amber-400" />
+            {bulkGroupBusy ? (
+              <Loader2 className="w-5 h-5 mb-0.5 shrink-0 animate-spin motion-reduce:animate-none text-amber-400" />
+            ) : (
+              <FolderPlus className="w-5 h-5 mb-0.5 shrink-0 text-amber-400" />
+            )}
             <span className="truncate max-w-full">Group</span>
           </button>
           {appState?.write_enabled && (
@@ -2508,25 +2836,35 @@ export default function App() {
           )}
           <button
             type="button"
-            disabled={selectedIds.length === 0}
+            aria-busy={bulkFavBusy}
+            disabled={selectedIds.length === 0 || bulkFavBusy}
             onClick={handleBulkFavorite}
             className="flex-1 min-w-0 flex flex-col items-center justify-center min-h-[48px] px-1 py-1.5 text-[10px] text-zinc-200 disabled:opacity-40"
           >
-            <Heart className="w-5 h-5 mb-0.5 shrink-0 text-rose-400" />
-            <span className="truncate max-w-full">Favorite</span>
+            {bulkFavBusy ? (
+              <Loader2 className="w-5 h-5 mb-0.5 shrink-0 animate-spin motion-reduce:animate-none text-rose-400" />
+            ) : (
+              <Heart className="w-5 h-5 mb-0.5 shrink-0 text-rose-400" />
+            )}
+            <span className="truncate max-w-full">{bulkFavBusy ? "Saving…" : "Favorite"}</span>
           </button>
           {appState?.write_enabled && (
             <button
               type="button"
-              disabled={selectedIds.length === 0}
+              aria-busy={trashBusy}
+              disabled={selectedIds.length === 0 || trashBusy}
               onClick={() => {
                 const targets = items.filter((it) => selectedIds.includes(it.id) && it.availability === "present");
                 if (targets.length > 0) requestTrash(targets);
               }}
               className="flex-1 min-w-0 flex flex-col items-center justify-center min-h-[48px] px-1 py-1.5 text-[10px] text-red-300 disabled:opacity-40"
             >
-              <Trash2 className="w-5 h-5 mb-0.5 shrink-0 text-red-400" />
-              <span className="truncate max-w-full">Delete</span>
+              {trashBusy ? (
+                <Loader2 className="w-5 h-5 mb-0.5 shrink-0 animate-spin motion-reduce:animate-none text-red-300" />
+              ) : (
+                <Trash2 className="w-5 h-5 mb-0.5 shrink-0 text-red-400" />
+              )}
+              <span className="truncate max-w-full">{trashBusy ? "Moving…" : "Delete"}</span>
             </button>
           )}
         </div>
@@ -2904,12 +3242,13 @@ export default function App() {
             trash={trashInfo}
             loading={trashLoading}
             busy={trashPanelBusy}
+            activeJob={activeJob}
             error={trashError}
             onRefresh={() => void refreshTrash()}
-            onRestoreBatch={(batchId) => void handleRestoreTrash({ batch_id: batchId })}
-            onRestoreItems={(trashIds) => void handleRestoreTrash({ trash_ids: trashIds })}
-            onEmptySelected={(trashIds, tok) => void handleEmptyTrash({ trash_ids: trashIds, confirm: tok })}
-            onEmptyAll={(tok) => void handleEmptyTrash({ all: true, confirm: tok })}
+            onRestoreBatch={(batchId) => handleRestoreTrash({ batch_id: batchId })}
+            onRestoreItems={(trashIds) => handleRestoreTrash({ trash_ids: trashIds })}
+            onEmptySelected={(trashIds, tok) => handleEmptyTrash({ trash_ids: trashIds, confirm: tok })}
+            onEmptyAll={(tok) => handleEmptyTrash({ all: true, confirm: tok })}
           />
         )}
 
@@ -2963,9 +3302,10 @@ export default function App() {
         folders={moveFolders}
         initialFolder={moveTarget?.initialFolder ?? ""}
         trashDir={appState?.trash_dir}
+        activeJob={activeJob}
+        onConfirmMove={executeMoveJob}
         onTrashFolder={requestTrashFolder}
         onClose={() => setMoveTarget(null)}
-        onMoved={handleMoveSuccess}
       />
 
       {/* Batch Tag modal */}
@@ -2981,9 +3321,10 @@ export default function App() {
               <h2 className="text-sm font-medium text-zinc-100">Tag {selectedIds.length} selected items</h2>
               <button
                 type="button"
+                disabled={bulkTagBusy}
                 onClick={() => setBatchTagOpen(false)}
                 aria-label="Close tag dialog"
-                className="p-1.5 text-zinc-400 hover:text-zinc-100"
+                className="p-1.5 text-zinc-400 hover:text-zinc-100 disabled:opacity-40"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2992,19 +3333,22 @@ export default function App() {
               onSubmit={(e) => {
                 e.preventDefault();
                 const clean = batchTagInput.trim().toLowerCase();
-                if (!clean) return;
-                setBatchTagInput("");
-                void handlePatch({ ids: selectedIds, add_tags: [clean] });
+                if (!clean || bulkTagBusy) return;
+                setBulkTagBusy(true);
+                void handlePatch({ ids: selectedIds, add_tags: [clean] })
+                  .then(() => setBatchTagInput(""))
+                  .finally(() => setBulkTagBusy(false));
               }}
               className="flex gap-2"
             >
               <input
                 value={batchTagInput}
+                disabled={bulkTagBusy}
                 onChange={(e) => setBatchTagInput(e.target.value)}
                 list="batch-tag-suggestions"
                 placeholder="Add a tag..."
                 autoFocus
-                className="flex-1 min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-xs text-zinc-100 placeholder:text-zinc-500"
+                className="flex-1 min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 disabled:opacity-60"
               />
               <datalist id="batch-tag-suggestions">
                 {allTagNames.map((t) => (
@@ -3013,9 +3357,12 @@ export default function App() {
               </datalist>
               <button
                 type="submit"
-                className="min-h-[44px] rounded-lg bg-amber-500 px-4 font-medium text-zinc-950 hover:bg-amber-400"
+                aria-busy={bulkTagBusy}
+                disabled={bulkTagBusy || !batchTagInput.trim()}
+                className="min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-4 font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-60"
               >
-                Add tag
+                {bulkTagBusy && <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />}
+                <span>{bulkTagBusy ? "Tagging…" : "Add tag"}</span>
               </button>
             </form>
             {(() => {
@@ -3030,8 +3377,12 @@ export default function App() {
                       <button
                         key={tag}
                         type="button"
-                        onClick={() => void handlePatch({ ids: selectedIds, remove_tags: [tag] })}
-                        className="min-h-[32px] inline-flex items-center gap-1 rounded-full bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+                        disabled={bulkTagBusy}
+                        onClick={() => {
+                          setBulkTagBusy(true);
+                          void handlePatch({ ids: selectedIds, remove_tags: [tag] }).finally(() => setBulkTagBusy(false));
+                        }}
+                        className="min-h-[32px] inline-flex items-center gap-1 rounded-full bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
                       >
                         <span>#{tag}</span>
                         <X className="w-3 h-3 text-zinc-400" />
@@ -3044,8 +3395,9 @@ export default function App() {
             <div className="flex justify-end">
               <button
                 type="button"
+                disabled={bulkTagBusy}
                 onClick={() => setBatchTagOpen(false)}
-                className="min-h-[40px] rounded-lg bg-zinc-800 px-4 text-xs text-zinc-200 hover:bg-zinc-700"
+                className="min-h-[40px] rounded-lg bg-zinc-800 px-4 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
               >
                 Done
               </button>
@@ -3067,9 +3419,10 @@ export default function App() {
               <h2 className="text-sm font-medium text-zinc-100">Add {selectedIds.length} items to group</h2>
               <button
                 type="button"
+                disabled={bulkGroupBusy}
                 onClick={() => setBatchGroupOpen(false)}
                 aria-label="Close group dialog"
-                className="p-1.5 text-zinc-400 hover:text-zinc-100"
+                className="p-1.5 text-zinc-400 hover:text-zinc-100 disabled:opacity-40"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -3080,17 +3433,22 @@ export default function App() {
                   <button
                     key={g.id}
                     type="button"
+                    disabled={bulkGroupBusy}
                     onClick={() => {
-                      void handleAddGroupItems(g.id, selectedIds);
-                      setBatchGroupOpen(false);
+                      setBulkGroupBusy(true);
+                      void handleAddGroupItems(g.id, selectedIds)
+                        .then(() => setBatchGroupOpen(false))
+                        .finally(() => setBulkGroupBusy(false));
                     }}
-                    className="w-full min-h-[40px] flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-left hover:bg-zinc-800"
+                    className="w-full min-h-[40px] flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-left hover:bg-zinc-800 disabled:opacity-60"
                   >
                     <span className="truncate font-medium text-zinc-100">
                       <span className="text-zinc-400 mr-1.5">[{g.type}]</span>
                       {g.name}
                     </span>
-                    <span className="text-[11px] text-zinc-500 tabular-nums">{g.item_count}</span>
+                    <span className="text-[11px] text-zinc-500 tabular-nums">
+                      {bulkGroupBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" /> : g.item_count}
+                    </span>
                   </button>
                 ))}
               </div>
@@ -3099,14 +3457,16 @@ export default function App() {
               onSubmit={(e) => {
                 e.preventDefault();
                 const clean = batchGroupNewName.trim();
-                if (!clean) return;
+                if (!clean || bulkGroupBusy) return;
+                setBulkGroupBusy(true);
                 void createGroup({ type: batchGroupNewType, name: clean })
                   .then((created) => handleAddGroupItems(created.id, selectedIds))
                   .then(() => {
                     setBatchGroupNewName("");
                     setBatchGroupOpen(false);
                   })
-                  .catch((err) => setError(err instanceof Error ? err.message : "Failed to create group"));
+                  .catch((err) => setError(err instanceof Error ? err.message : "Failed to create group"))
+                  .finally(() => setBulkGroupBusy(false));
               }}
               className="border-t border-zinc-800 pt-3 space-y-2"
             >
@@ -3114,9 +3474,10 @@ export default function App() {
               <div className="flex gap-2">
                 <select
                   aria-label="New group type"
+                  disabled={bulkGroupBusy}
                   value={batchGroupNewType}
                   onChange={(e) => setBatchGroupNewType(e.target.value as "project" | "pack" | "collection")}
-                  className="min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-xs text-zinc-200"
+                  className="min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-xs text-zinc-200 disabled:opacity-60"
                 >
                   <option value="project">Project</option>
                   <option value="pack">Pack</option>
@@ -3124,17 +3485,20 @@ export default function App() {
                 </select>
                 <input
                   value={batchGroupNewName}
+                  disabled={bulkGroupBusy}
                   onChange={(e) => setBatchGroupNewName(e.target.value)}
                   placeholder="Group name..."
-                  className="flex-1 min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-xs text-zinc-100 placeholder:text-zinc-500"
+                  className="flex-1 min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-xs text-zinc-100 placeholder:text-zinc-500 disabled:opacity-60"
                 />
               </div>
               <button
                 type="submit"
-                disabled={!batchGroupNewName.trim()}
-                className="w-full min-h-[44px] rounded-lg bg-amber-500 font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-40"
+                aria-busy={bulkGroupBusy}
+                disabled={!batchGroupNewName.trim() || bulkGroupBusy}
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-500 font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-60"
               >
-                Create &amp; add items
+                {bulkGroupBusy && <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />}
+                <span>{bulkGroupBusy ? "Adding items…" : "Create & add items"}</span>
               </button>
             </form>
           </div>
@@ -3231,6 +3595,15 @@ export default function App() {
       {/* Move to Trash confirm sheet */}
       {trashModalTargets && (() => {
         const summary = summarizeTrashTargets(trashModalTargets.items);
+        const elapsedMs = activeJob ? Math.max(0, jobNowMs - activeJob.started_at * 1000) : 0;
+        const showBar = Boolean(
+          trashBusy &&
+            activeJob &&
+            (activeJob.kind === "trash" || activeJob.kind === "junk_trash") &&
+            shouldShowJobProgress(activeJob.total, elapsedMs)
+        );
+        const pct =
+          activeJob && activeJob.total > 0 ? Math.min(100, Math.round((activeJob.done / activeJob.total) * 100)) : 0;
         return (
           <div
             role="dialog"
@@ -3263,22 +3636,48 @@ export default function App() {
                   <li className="text-zinc-500">+ {summary.extraCount} more…</li>
                 )}
               </ul>
+              {showBar && activeJob && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-red-100 font-medium">
+                    <span className="flex items-center gap-1.5">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-red-300" />
+                      <span>
+                        Moving {activeJob.done} of {activeJob.total}…
+                      </span>
+                    </span>
+                    <span className="text-[11px] tabular-nums text-red-200">{formatElapsed(elapsedMs)}</span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
+                    <div className="h-full bg-red-500 transition-all" style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+              )}
               <div className="flex items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
                   disabled={trashBusy}
                   onClick={() => setTrashModalTargets(null)}
-                  className="min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-800 px-4 font-medium text-zinc-200 hover:bg-zinc-700"
+                  className="min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-800 px-4 font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
+                  aria-busy={trashBusy}
                   disabled={trashBusy}
                   onClick={() => void confirmTrash()}
-                  className="min-h-[44px] rounded-lg bg-red-600 px-4 font-medium text-white hover:bg-red-500 disabled:opacity-50"
+                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-red-600 px-4 font-medium text-white hover:bg-red-500 disabled:opacity-70"
                 >
-                  {trashBusy ? "Moving..." : "Move to Trash"}
+                  {trashBusy && <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />}
+                  <span>
+                    {trashBusy
+                      ? `Moving ${summary.count} ${summary.count === 1 ? "item" : "items"} to Trash…`
+                      : "Move to Trash"}
+                  </span>
                 </button>
               </div>
             </div>
@@ -3375,59 +3774,106 @@ export default function App() {
       )}
 
       {/* Confirm Duplicate Resolve sheet */}
-      {dupResolveConfirm && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Confirm duplicate resolution"
-          className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/75 p-3"
-        >
-          <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-4 space-y-3 text-xs shadow-2xl">
-            <div className="flex items-start gap-2.5">
-              <div className="p-2 rounded-lg bg-red-500/15 text-red-400 shrink-0">
-                <Trash2 className="w-4 h-4" />
+      {dupResolveConfirm && (() => {
+        const elapsedMs = activeJob ? Math.max(0, jobNowMs - activeJob.started_at * 1000) : 0;
+        const showBar = Boolean(
+          dupsBusy &&
+            activeJob &&
+            activeJob.kind === "duplicates_resolve" &&
+            shouldShowJobProgress(activeJob.total, elapsedMs)
+        );
+        const pct =
+          activeJob && activeJob.total > 0 ? Math.min(100, Math.round((activeJob.done / activeJob.total) * 100)) : 0;
+        const grpCnt = dupResolveConfirm.payload.length;
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirm duplicate resolution"
+            className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/75 p-3"
+          >
+            <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-4 space-y-3 text-xs shadow-2xl">
+              <div className="flex items-start gap-2.5">
+                <div className="p-2 rounded-lg bg-red-500/15 text-red-400 shrink-0">
+                  <Trash2 className="w-4 h-4" />
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <h2 className="text-sm font-semibold text-zinc-100">{dupResolveConfirm.title}</h2>
+                  <p className="text-zinc-400">{dupResolveConfirm.subtitle}</p>
+                </div>
               </div>
-              <div className="min-w-0 space-y-1">
-                <h2 className="text-sm font-semibold text-zinc-100">{dupResolveConfirm.title}</h2>
-                <p className="text-zinc-400">{dupResolveConfirm.subtitle}</p>
-              </div>
-            </div>
-            <ul className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 space-y-1 text-[11px] text-zinc-300 max-h-44 overflow-y-auto">
-              {dupResolveConfirm.paths.map((p, idx) => (
-                <li key={idx} className="font-mono break-all">
-                  {p}
-                </li>
-              ))}
-              {dupResolveConfirm.extraCount > 0 && (
-                <li className="text-zinc-500">+ {dupResolveConfirm.extraCount} more…</li>
+              <ul className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 space-y-1 text-[11px] text-zinc-300 max-h-44 overflow-y-auto">
+                {dupResolveConfirm.paths.map((p, idx) => (
+                  <li key={idx} className="font-mono break-all">
+                    {p}
+                  </li>
+                ))}
+                {dupResolveConfirm.extraCount > 0 && (
+                  <li className="text-zinc-500">+ {dupResolveConfirm.extraCount} more…</li>
+                )}
+              </ul>
+              {showBar && activeJob && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-red-100 font-medium">
+                    <span className="flex items-center gap-1.5">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-red-300" />
+                      <span>
+                        Resolving {activeJob.done} of {activeJob.total}…
+                      </span>
+                    </span>
+                    <span className="text-[11px] tabular-nums text-red-200">{formatElapsed(elapsedMs)}</span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
+                    <div className="h-full bg-red-500 transition-all" style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
               )}
-            </ul>
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                disabled={dupsBusy}
-                onClick={() => setDupResolveConfirm(null)}
-                className="min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-800 px-4 font-medium text-zinc-200 hover:bg-zinc-700"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={dupsBusy}
-                onClick={() => void confirmResolveDuplicates()}
-                className="min-h-[44px] rounded-lg bg-red-600 px-4 font-medium text-white hover:bg-red-500 disabled:opacity-50"
-              >
-                {dupsBusy ? "Moving..." : "Move to Trash"}
-              </button>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={dupsBusy}
+                  onClick={() => setDupResolveConfirm(null)}
+                  className="min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-800 px-4 font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  aria-busy={dupsBusy}
+                  disabled={dupsBusy}
+                  onClick={() => void confirmResolveDuplicates()}
+                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-red-600 px-4 font-medium text-white hover:bg-red-500 disabled:opacity-70"
+                >
+                  {dupsBusy && <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />}
+                  <span>
+                    {dupsBusy
+                      ? `Resolving ${grpCnt} ${grpCnt === 1 ? "group" : "groups"}…`
+                      : "Move to Trash"}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Confirm Folder Trash sheet */}
       {trashFolderModal && (() => {
         const needsTyped = requiresTypedFolderConfirm(trashFolderModal.total_count);
         const typedValid = !needsTyped || trashFolderTypedName.trim() === trashFolderModal.name;
+        const elapsedMs = activeJob ? Math.max(0, jobNowMs - activeJob.started_at * 1000) : 0;
+        const showBar = Boolean(
+          trashFolderBusy &&
+            activeJob &&
+            activeJob.kind === "trash_folder" &&
+            shouldShowJobProgress(activeJob.total, elapsedMs)
+        );
+        const pct =
+          activeJob && activeJob.total > 0 ? Math.min(100, Math.round((activeJob.done / activeJob.total) * 100)) : 0;
         return (
           <div
             role="dialog"
@@ -3467,12 +3913,34 @@ export default function App() {
                   </span>
                   <input
                     value={trashFolderTypedName}
+                    disabled={trashFolderBusy}
                     onChange={(e) => setTrashFolderTypedName(e.target.value)}
                     placeholder={trashFolderModal.name}
                     autoFocus
-                    className="w-full min-h-[44px] rounded-lg border border-red-500/40 bg-zinc-900 px-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-red-400"
+                    className="w-full min-h-[44px] rounded-lg border border-red-500/40 bg-zinc-900 px-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-red-400 disabled:opacity-60"
                   />
                 </label>
+              )}
+
+              {showBar && activeJob && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-red-100 font-medium">
+                    <span className="flex items-center gap-1.5">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-red-300" />
+                      <span>
+                        Moving {activeJob.done} of {activeJob.total}…
+                      </span>
+                    </span>
+                    <span className="text-[11px] tabular-nums text-red-200">{formatElapsed(elapsedMs)}</span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
+                    <div className="h-full bg-red-500 transition-all" style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
               )}
 
               <div className="flex items-center justify-end gap-2 pt-1">
@@ -3480,16 +3948,22 @@ export default function App() {
                   type="button"
                   disabled={trashFolderBusy}
                   onClick={() => setTrashFolderModal(null)}
-                  className="min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-800 px-4 font-medium text-zinc-200 hover:bg-zinc-700"
+                  className="min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-800 px-4 font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
+                  aria-busy={trashFolderBusy}
                   disabled={!typedValid || trashFolderBusy}
-                  className="min-h-[44px] rounded-lg bg-red-600 px-4 font-medium text-white hover:bg-red-500 disabled:opacity-40"
+                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-red-600 px-4 font-medium text-white hover:bg-red-500 disabled:opacity-70"
                 >
-                  {trashFolderBusy ? "Moving..." : "Trash folder"}
+                  {trashFolderBusy && <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />}
+                  <span>
+                    {trashFolderBusy
+                      ? `Moving ${trashFolderModal.total_count} to Trash…`
+                      : "Trash folder"}
+                  </span>
                 </button>
               </div>
             </form>
@@ -3497,23 +3971,145 @@ export default function App() {
         );
       })()}
 
-      {/* 10s Undo toast after trashing */}
-      {undoToast && (
+      {/* Partial failures detail sheet */}
+      {partialFailuresModal && (
         <div
-          role="status"
-          className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-16 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 rounded-xl border border-zinc-700 bg-zinc-900/95 backdrop-blur px-3.5 py-2 text-xs text-zinc-100 shadow-2xl max-w-[92vw]"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Partial failure details"
+          className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/75 p-3"
         >
-          <span className="truncate">{undoToast.label}</span>
+          <div className="w-full max-w-lg rounded-xl border border-zinc-800 bg-zinc-950 p-4 space-y-3 text-xs shadow-2xl">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <h2 className="text-sm font-semibold text-zinc-100 truncate">{partialFailuresModal.title}</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPartialFailuresModal(null)}
+                aria-label="Close details"
+                className="p-1.5 text-zinc-400 hover:text-zinc-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="max-h-64 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-900 divide-y divide-zinc-800/80">
+              {partialFailuresModal.failures.map((f, i) => (
+                <div key={`${f.id}-${i}`} className="px-3 py-2 space-y-0.5">
+                  <div className="font-mono text-[11px] text-zinc-200 break-all">{f.path || f.id}</div>
+                  <div className="text-[11px] text-red-400">{f.error}</div>
+                </div>
+              ))}
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setPartialFailuresModal(null)}
+                className="min-h-[44px] rounded-lg bg-zinc-800 px-4 font-medium text-zinc-100 hover:bg-zinc-700"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Background / recovered running job progress banner (when no modal is showing it) */}
+      {activeJob &&
+        !trashModalTargets &&
+        !dupResolveConfirm &&
+        !trashFolderModal &&
+        moveTarget === null && (() => {
+          const elapsedMs = Math.max(0, jobNowMs - activeJob.started_at * 1000);
+          const pct = activeJob.total > 0 ? Math.min(100, Math.round((activeJob.done / activeJob.total) * 100)) : 0;
+          const showBar = shouldShowJobProgress(activeJob.total, elapsedMs);
+          return (
+            <div
+              role="status"
+              aria-live="polite"
+              className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-16 left-1/2 -translate-x-1/2 z-40 w-[min(92vw,26rem)] rounded-xl border border-amber-500/40 bg-zinc-900/95 backdrop-blur px-3.5 py-2.5 text-xs text-zinc-100 shadow-2xl space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2 min-w-0 font-medium">
+                  <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin motion-reduce:animate-none text-amber-400" />
+                  <span className="truncate">{activeJob.label || "Working…"}</span>
+                </span>
+                {showBar && (
+                  <span className="shrink-0 text-[11px] tabular-nums text-amber-300">
+                    {activeJob.done} of {activeJob.total} · {formatElapsed(elapsedMs)}
+                  </span>
+                )}
+              </div>
+              {showBar && (
+                <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
+                  <div className="h-full bg-amber-500 transition-all" style={{ width: `${pct}%` }} />
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+      {/* Action feedback toast (success + Undo, partial + Details, error + Retry) */}
+      {statusToast && (
+        <div
+          role={statusToast.tone === "error" ? "alert" : "status"}
+          aria-live={statusToast.tone === "error" ? "assertive" : "polite"}
+          className={`fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-16 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 rounded-xl border backdrop-blur px-3.5 py-2 text-xs shadow-2xl max-w-[92vw] ${
+            statusToast.tone === "error"
+              ? "border-red-500/50 bg-red-950/95 text-red-100"
+              : statusToast.tone === "partial"
+                ? "border-amber-500/50 bg-zinc-900/95 text-amber-100"
+                : "border-zinc-700 bg-zinc-900/95 text-zinc-100"
+          }`}
+        >
+          {statusToast.tone === "error" ? (
+            <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
+          ) : statusToast.tone === "partial" ? (
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+          )}
+          <span className="min-w-0 truncate">{statusToast.message}</span>
+          {statusToast.batchId && (
+            <button
+              type="button"
+              onClick={() => void handleUndoTrashToast(statusToast.batchId)}
+              className="min-h-[36px] shrink-0 rounded-md bg-amber-500 px-2.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
+            >
+              Undo
+            </button>
+          )}
+          {statusToast.failed && statusToast.failed.length > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                setPartialFailuresModal({
+                  title: statusToast.message,
+                  failures: statusToast.failed ?? [],
+                })
+              }
+              className="min-h-[36px] shrink-0 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+            >
+              Details
+            </button>
+          )}
+          {statusToast.onRetry && (
+            <button
+              type="button"
+              onClick={() => {
+                const retry = statusToast.onRetry;
+                setStatusToast(null);
+                retry?.();
+              }}
+              className="min-h-[36px] shrink-0 rounded-md bg-red-500 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-400"
+            >
+              Retry
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => void handleUndoTrashToast()}
-            className="min-h-[36px] shrink-0 rounded-md bg-amber-500 px-2.5 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
-          >
-            Undo
-          </button>
-          <button
-            type="button"
-            onClick={() => setUndoToast(null)}
+            onClick={() => setStatusToast(null)}
             aria-label="Dismiss notification"
             className="p-1 text-zinc-400 hover:text-zinc-100"
           >

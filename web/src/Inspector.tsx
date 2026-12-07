@@ -12,6 +12,7 @@ import {
   FolderInput,
   Heart,
   Layers,
+  Loader2,
   Paintbrush,
   Trash2,
   Type,
@@ -39,6 +40,7 @@ interface Props {
   allTags: string[];
   allGroups: GroupInfo[];
   writeEnabled?: boolean;
+  isPending?: boolean;
   hasPrev?: boolean;
   hasNext?: boolean;
   onPrev?: () => void;
@@ -68,6 +70,7 @@ export function Inspector({
   allTags,
   allGroups,
   writeEnabled = false,
+  isPending = false,
   hasPrev = false,
   hasNext = false,
   onPrev,
@@ -91,6 +94,7 @@ export function Inspector({
   const [confirmForget, setConfirmForget] = useState(false);
   const [members, setMembers] = useState<{ items: ZipMember[]; total: number } | null>(null);
   const [membersLoading, setMembersLoading] = useState(false);
+  const [savingPatch, setSavingPatch] = useState(false);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const isZipBased = ["zip", "procreate", "brush", "brushset"].includes(item.ext.toLowerCase());
@@ -131,10 +135,20 @@ export function Inspector({
   const imgUrl = previewImageUrl(item, "l");
   const fullPath = displayPathFor(item);
 
+  async function runPatch(payload: PatchPayload) {
+    if (savingPatch) return;
+    setSavingPatch(true);
+    try {
+      await onPatch(payload);
+    } finally {
+      setSavingPatch(false);
+    }
+  }
+
   async function saveTitle() {
     const clean = title.trim();
     if (clean && clean !== item.title) {
-      await onPatch({ ids: [item.id], title: clean });
+      await runPatch({ ids: [item.id], title: clean });
     } else {
       setTitle(item.title);
     }
@@ -142,7 +156,7 @@ export function Inspector({
 
   async function saveNotes() {
     if (notes !== item.notes) {
-      await onPatch({ ids: [item.id], notes });
+      await runPatch({ ids: [item.id], notes });
     }
   }
 
@@ -150,14 +164,14 @@ export function Inspector({
     const clean = raw.trim().toLowerCase();
     if (!clean) return;
     setTagInput("");
-    await onPatch({ ids: [item.id], add_tags: [clean] });
+    await runPatch({ ids: [item.id], add_tags: [clean] });
   }
 
   function toggleApp(appName: string) {
     const next = item.apps.includes(appName)
       ? item.apps.filter((a) => a !== appName)
       : [...item.apps, appName];
-    void onPatch({ ids: [item.id], apps: next });
+    void runPatch({ ids: [item.id], apps: next });
   }
 
   async function copyPath() {
@@ -200,14 +214,19 @@ export function Inspector({
             </>
           )}
           <span className="text-xs font-medium uppercase tracking-wider text-zinc-400 pl-1">Details</span>
+          {savingPatch && (
+            <Loader2 className="w-3.5 h-3.5 ml-1 animate-spin motion-reduce:animate-none text-amber-400" />
+          )}
         </div>
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() => void onPatch({ ids: [item.id], favorite: !item.favorite })}
+            aria-busy={savingPatch}
+            disabled={savingPatch || isPending}
+            onClick={() => void runPatch({ ids: [item.id], favorite: !item.favorite })}
             aria-label={item.favorite ? "Remove from favorites" : "Add to favorites"}
             aria-pressed={item.favorite}
-            className={`flex items-center justify-center min-w-[44px] min-h-[44px] lg:min-w-8 lg:min-h-8 rounded-md hover:bg-zinc-800 transition-colors ${
+            className={`flex items-center justify-center min-w-[44px] min-h-[44px] lg:min-w-8 lg:min-h-8 rounded-md hover:bg-zinc-800 transition-colors disabled:opacity-60 ${
               item.favorite ? "text-rose-400" : "text-zinc-400"
             }`}
           >
@@ -684,18 +703,25 @@ export function Inspector({
           {writeEnabled && item.availability === "present" && onTrash && (
             <button
               type="button"
+              aria-busy={isPending}
+              disabled={isPending}
               onClick={() => onTrash(item)}
-              className="mt-2 flex items-center justify-center gap-2 w-full min-h-[44px] rounded-md border border-red-500/40 bg-red-500/15 text-red-200 font-medium py-2.5 text-xs hover:bg-red-500/25 transition-colors"
+              className="mt-2 flex items-center justify-center gap-2 w-full min-h-[44px] rounded-md border border-red-500/40 bg-red-500/15 text-red-200 font-medium py-2.5 text-xs hover:bg-red-500/25 transition-colors disabled:opacity-60"
             >
-              <Trash2 className="w-3.5 h-3.5 text-red-400" />
-              Delete (Move to Trash)
+              {isPending ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-red-300" />
+              ) : (
+                <Trash2 className="w-3.5 h-3.5 text-red-400" />
+              )}
+              {isPending ? "Moving to Trash…" : "Delete (Move to Trash)"}
             </button>
           )}
           {writeEnabled && item.availability === "present" && onMove && (
             <button
               type="button"
+              disabled={isPending}
               onClick={() => onMove(item)}
-              className="mt-2 flex items-center justify-center gap-2 w-full min-h-[44px] rounded-md border border-zinc-700 bg-zinc-800 text-zinc-100 font-medium py-2.5 text-xs hover:bg-zinc-700 transition-colors"
+              className="mt-2 flex items-center justify-center gap-2 w-full min-h-[44px] rounded-md border border-zinc-700 bg-zinc-800 text-zinc-100 font-medium py-2.5 text-xs hover:bg-zinc-700 transition-colors disabled:opacity-60"
             >
               <FolderInput className="w-3.5 h-3.5 text-amber-400" />
               Move to folder…

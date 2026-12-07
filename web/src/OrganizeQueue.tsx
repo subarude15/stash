@@ -1,4 +1,4 @@
-import { Check, FolderInput, SkipForward } from "lucide-react";
+import { Check, FolderInput, Loader2, SkipForward } from "lucide-react";
 import { previewImageUrl, type Item, type OrganizeSuggestion } from "./api.ts";
 import { KindGlyph } from "./Inspector.tsx";
 
@@ -103,12 +103,17 @@ export function OrganizeQueue({
               <div className="grid grid-cols-3 gap-2">
                 <button
                   type="button"
+                  aria-busy={busy}
                   disabled={busy || !sug.suggested_folder}
                   onClick={() => onApprove(sug)}
-                  className="min-h-[44px] flex items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-2 text-xs font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-40"
+                  className="min-h-[44px] flex items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-2 text-xs font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-60"
                 >
-                  <Check className="w-3.5 h-3.5" />
-                  Approve
+                  {busy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />
+                  ) : (
+                    <Check className="w-3.5 h-3.5" />
+                  )}
+                  {busy ? "Moving…" : "Approve"}
                 </button>
                 <button
                   type="button"
