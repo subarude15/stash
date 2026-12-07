@@ -342,11 +342,52 @@ def move_file(
         return final_rel, st.st_mtime_ns, final_rel != src_norm
 
 
+PROTECTED_ROOT_CHILDREN = {"00_active", "01_assets", "_zip_backups", "_software_installers"}
+PROTECTED_PARENT_DIRS = {"00_active", "01_assets"}
+
+
 def _validate_trash_dir_name(trash_dir: str) -> str:
     td = (trash_dir or "").strip().replace("\\", "/").strip("/")
     if not td or "/" in td or td in {".", ".."} or "\x00" in td:
         raise UnsafePathError("Invalid trash directory configuration")
     return td
+
+
+def get_protected_folder_reason(
+    folder: str | None,
+    *,
+    excludes: Iterable[str] = (),
+    trash_dir: str = "_Stash_Trash",
+) -> str | None:
+    """Return a plain refusal message if `folder` is protected from whole-folder trashing."""
+    td = _validate_trash_dir_name(trash_dir)
+    raw = (folder or "").strip().replace("\\", "/")
+    if "\x00" in raw:
+        return "Invalid folder path"
+    if not raw or raw in {".", "/"}:
+        return "Cannot trash the Design root folder"
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        return "Absolute paths are not allowed"
+
+    parts = [seg for seg in raw.split("/") if seg]
+    if not parts:
+        return "Cannot trash the Design root folder"
+    for seg in parts:
+        if seg in {".", ".."}:
+            return "Path traversal segments are not allowed"
+        if _is_excluded(seg, excludes):
+            return f"Cannot trash excluded system folder '{seg}'"
+
+    top = parts[0].lower()
+    if top == td.lower():
+        return f"Cannot trash '{td}' itself"
+    if top in {"_zip_backups", "_software_installers"}:
+        return f"Cannot trash protected folder '{parts[0]}'"
+    if len(parts) == 1 and top in PROTECTED_PARENT_DIRS:
+        return f"Cannot trash protected top-level folder '{parts[0]}'"
+    if len(parts) == 2 and top in PROTECTED_PARENT_DIRS:
+        return f"Cannot trash protected type folder '{parts[0]}/{parts[1]}'"
+    return None
 
 
 def collect_folder_rel_paths(
@@ -358,6 +399,9 @@ def collect_folder_rel_paths(
 ) -> list[str]:
     """Safely collect relative paths of regular files under `folder` inside write_root."""
     td = _validate_trash_dir_name(trash_dir)
+    protected_reason = get_protected_folder_reason(folder, excludes=excludes, trash_dir=td)
+    if protected_reason:
+        raise UnsafePathError(protected_reason)
     root_real = _resolve_root_real(write_root)
     rel_folder = normalize_rel_folder(folder, excludes=excludes)
     if not rel_folder or rel_folder == td or rel_folder.startswith(td + "/"):

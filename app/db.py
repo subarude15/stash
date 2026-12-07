@@ -9,7 +9,7 @@ import time
 import uuid
 from typing import Any
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 ALLOWED_REVIEWS = {"unreviewed", "reviewed", "deferred"}
 ALLOWED_STATUSES = {"", "concept", "active", "finished", "abandoned"}
@@ -184,6 +184,23 @@ CREATE INDEX IF NOT EXISTS idx_trash_batch ON trash_items(batch_id);
 CREATE INDEX IF NOT EXISTS idx_trash_op ON trash_items(op_id);
 """
 
+SCHEMA_V8_UPGRADE_SQL = """
+CREATE TABLE IF NOT EXISTS duplicate_merges (
+    id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    keep_item_id TEXT NOT NULL,
+    source_item_ids_json TEXT NOT NULL DEFAULT '[]',
+    added_tags_json TEXT NOT NULL DEFAULT '[]',
+    added_groups_json TEXT NOT NULL DEFAULT '[]',
+    prev_favorite INTEGER NOT NULL DEFAULT 0,
+    new_favorite INTEGER NOT NULL DEFAULT 0,
+    reverted INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dup_merges_batch ON duplicate_merges(batch_id, reverted);
+CREATE INDEX IF NOT EXISTS idx_dup_merges_keep ON duplicate_merges(keep_item_id);
+"""
+
 
 def connect(db_path: str | os.PathLike[str]) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
@@ -223,6 +240,8 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.executescript(SCHEMA_V6_SQL)
     if ver < 7:
         conn.executescript(SCHEMA_V7_UPGRADE_SQL)
+    if ver < 8:
+        conn.executescript(SCHEMA_V8_UPGRADE_SQL)
     if ver < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
@@ -1198,12 +1217,14 @@ def list_folders(conn: sqlite3.Connection, root_id: int | None = None) -> list[d
 
     direct_counts: collections.Counter[str] = collections.Counter()
     subtree_counts: collections.Counter[str] = collections.Counter()
+    subtree_sizes: collections.Counter[str] = collections.Counter()
     last_seen_map: dict[str, float] = {}
     all_folders: set[str] = {""}
 
-    for rel, fs in conn.execute(f"SELECT rel_path, first_seen FROM items {where}", params):
+    for rel, fs, sz in conn.execute(f"SELECT rel_path, first_seen, size FROM items {where}", params):
         idx = rel.rfind("/")
         folder = rel[:idx] if idx > 0 else ""
+        size_val = int(sz or 0)
         direct_counts[folder] += 1
         all_folders.add(folder)
         if folder:
@@ -1212,9 +1233,11 @@ def list_folders(conn: sqlite3.Connection, root_id: int | None = None) -> list[d
                 anc = "/".join(parts[:k])
                 all_folders.add(anc)
                 subtree_counts[anc] += 1
+                subtree_sizes[anc] += size_val
                 if fs > last_seen_map.get(anc, 0.0):
                     last_seen_map[anc] = fs
         subtree_counts[""] += 1
+        subtree_sizes[""] += size_val
         if fs > last_seen_map.get("", 0.0):
             last_seen_map[""] = fs
 
@@ -1243,6 +1266,7 @@ def list_folders(conn: sqlite3.Connection, root_id: int | None = None) -> list[d
                 "depth": path.count("/") + 1 if path else 0,
                 "item_count": direct_counts.get(path, 0),
                 "total_count": subtree_counts.get(path, 0),
+                "total_size": subtree_sizes.get(path, 0),
                 "recent_count": recent_ops_count.get(path, 0),
                 "last_used": last_used,
             }
@@ -1282,6 +1306,179 @@ def get_group_dominant_folder(
     if top_cnt < 2 and (total != 1 or not top_folder):
         return None
     return {"folder": top_folder, "count": top_cnt, "total": total}
+
+
+def merge_duplicate_metadata(
+    conn: sqlite3.Connection,
+    *,
+    batch_id: str,
+    keep_item_id: str,
+    source_snaps: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """
+    Merge tags, groups, and favorite from `source_snaps` onto `keep_item_id`,
+    recording the exact delta in `duplicate_merges` so Undo/Restore reverses it.
+    """
+    keep_item = get_item(conn, keep_item_id)
+    if not keep_item or not source_snaps:
+        return None
+
+    keep_tags_lower = {t.lower() for t in keep_item["tags"]}
+    added_tags: list[str] = []
+    seen_new_tags: set[str] = set()
+    for snap in source_snaps:
+        for tg in snap.get("tags") or []:
+            clean = str(tg).strip()
+            low = clean.lower()
+            if clean and low not in keep_tags_lower and low not in seen_new_tags:
+                seen_new_tags.add(low)
+                added_tags.append(clean)
+
+    keep_group_ids = {g["id"] for g in keep_item["groups"]}
+    added_groups: list[dict[str, str]] = []
+    seen_new_groups: set[str] = set()
+    for snap in source_snaps:
+        for grp in snap.get("groups") or []:
+            gid = grp.get("id") if isinstance(grp, dict) else None
+            role = (grp.get("role") or "") if isinstance(grp, dict) else ""
+            if gid and gid not in keep_group_ids and gid not in seen_new_groups:
+                if conn.execute("SELECT 1 FROM groups WHERE id = ?", (gid,)).fetchone():
+                    seen_new_groups.add(gid)
+                    added_groups.append({"id": gid, "role": role})
+
+    prev_fav = 1 if keep_item["favorite"] else 0
+    src_fav = any(bool(snap.get("favorite")) for snap in source_snaps)
+    new_fav = 1 if (prev_fav or src_fav) else 0
+
+    for tg in added_tags:
+        tid = _ensure_tag(conn, tg)
+        if tid is not None:
+            conn.execute("INSERT OR IGNORE INTO item_tags(item_id, tag_id) VALUES (?, ?)", (keep_item_id, tid))
+
+    for grp in added_groups:
+        conn.execute(
+            "INSERT OR IGNORE INTO group_items(group_id, item_id, role) VALUES (?, ?, ?)",
+            (grp["id"], keep_item_id, grp["role"]),
+        )
+
+    if new_fav and not prev_fav:
+        conn.execute("UPDATE items SET favorite = 1 WHERE id = ?", (keep_item_id,))
+
+    merge_id = str(uuid.uuid4())
+    source_ids = [str(s["id"]) for s in source_snaps if s.get("id")]
+    conn.execute(
+        """
+        INSERT INTO duplicate_merges(
+            id, batch_id, keep_item_id, source_item_ids_json,
+            added_tags_json, added_groups_json, prev_favorite, new_favorite,
+            reverted, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        """,
+        (
+            merge_id,
+            batch_id,
+            keep_item_id,
+            json.dumps(source_ids),
+            json.dumps(added_tags),
+            json.dumps(added_groups),
+            prev_fav,
+            new_fav,
+            time.time(),
+        ),
+    )
+    sync_fts(conn, keep_item_id)
+    conn.commit()
+    return {
+        "id": merge_id,
+        "keep_item_id": keep_item_id,
+        "added_tags": added_tags,
+        "added_groups": added_groups,
+        "prev_favorite": bool(prev_fav),
+        "new_favorite": bool(new_fav),
+    }
+
+
+def reverse_duplicate_merges_for_restore(
+    conn: sqlite3.Connection,
+    batch_ids: list[str] | set[str],
+    restored_item_ids: set[str] | None = None,
+) -> list[str]:
+    """
+    Reverse recorded metadata merges when trashed duplicate copies are restored/undone.
+    If some sibling copies in the same batch remain trashed, re-apply only those siblings.
+    Returns updated keep_item_ids.
+    """
+    clean_batches = sorted({b for b in batch_ids if b})
+    if not clean_batches:
+        return []
+    ph = ",".join("?" * len(clean_batches))
+    rows = conn.execute(
+        f"SELECT * FROM duplicate_merges WHERE reverted = 0 AND batch_id IN ({ph})",
+        clean_batches,
+    ).fetchall()
+    if not rows:
+        return []
+
+    updated_keeps: list[str] = []
+    for r in rows:
+        try:
+            source_ids = [str(x) for x in json.loads(r["source_item_ids_json"] or "[]")]
+            added_tags = [str(x) for x in json.loads(r["added_tags_json"] or "[]")]
+            added_groups = [g for g in json.loads(r["added_groups_json"] or "[]") if isinstance(g, dict) and g.get("id")]
+        except (ValueError, TypeError):
+            source_ids, added_tags, added_groups = [], [], []
+
+        if restored_item_ids is not None and source_ids and not (restored_item_ids & set(source_ids)):
+            continue
+
+        keep_id = r["keep_item_id"]
+        keep_exists = conn.execute("SELECT 1 FROM items WHERE id = ?", (keep_id,)).fetchone() is not None
+        if keep_exists:
+            if added_tags:
+                names = [t.strip().lower() for t in added_tags if t.strip()]
+                if names:
+                    nph = ",".join("?" * len(names))
+                    tids = [tr["id"] for tr in conn.execute(f"SELECT id FROM tags WHERE name IN ({nph})", names)]
+                    if tids:
+                        tph = ",".join("?" * len(tids))
+                        conn.execute(
+                            f"DELETE FROM item_tags WHERE item_id = ? AND tag_id IN ({tph})",
+                            [keep_id, *tids],
+                        )
+            if added_groups:
+                gids = [str(g["id"]) for g in added_groups]
+                gph = ",".join("?" * len(gids))
+                conn.execute(
+                    f"DELETE FROM group_items WHERE item_id = ? AND group_id IN ({gph})",
+                    [keep_id, *gids],
+                )
+            if int(r["new_favorite"]) == 1 and int(r["prev_favorite"]) == 0:
+                conn.execute("UPDATE items SET favorite = 0 WHERE id = ?", (keep_id,))
+            sync_fts(conn, keep_id)
+            updated_keeps.append(keep_id)
+
+        conn.execute("UPDATE duplicate_merges SET reverted = 1 WHERE id = ?", (r["id"],))
+        conn.commit()
+
+        # If partial restore left other siblings from the same batch still trashed, re-apply those siblings cleanly.
+        if keep_exists and source_ids:
+            still_trashed = conn.execute(
+                f"SELECT item_id, metadata_json FROM trash_items WHERE batch_id = ? AND state = 'trashed'",
+                (r["batch_id"],),
+            ).fetchall()
+            rem_snaps = []
+            for st in still_trashed:
+                if st["item_id"] in source_ids:
+                    try:
+                        rem_snaps.append(json.loads(st["metadata_json"] or "{}"))
+                    except (ValueError, TypeError):
+                        pass
+            if rem_snaps:
+                merge_duplicate_metadata(conn, batch_id=r["batch_id"], keep_item_id=keep_id, source_snaps=rem_snaps)
+
+    return updated_keeps
+
 
 
 

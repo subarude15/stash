@@ -1048,6 +1048,7 @@ def test_writes_disabled_returns_403_and_v5_to_v6_migration(tmp_path: Path) -> N
         assert client.post("/api/trash/empty", json={"confirm": "EMPTY", "all": True}).status_code == 403
         assert client.get("/api/junk/candidates").status_code == 403
         assert client.post("/api/junk/dismiss", json={"key": "zero_bytes"}).status_code == 403
+        assert client.post("/api/duplicates/resolve", json={"groups": [{"keep_id": "a", "trash_ids": ["b"]}]}).status_code == 403
 
 
 def test_writer_safety_escape_no_overwrite_no_delete_and_excludes(tmp_path: Path) -> None:
@@ -1318,7 +1319,9 @@ def test_v6_to_v7_migration_trash_restore_collision_and_scan_exclude(tmp_path: P
 
     mig = db_mod.connect(v6_path)
     db_mod.init_db(mig)
-    assert mig.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert mig.execute("PRAGMA user_version").fetchone()[0] == db_mod.SCHEMA_VERSION
+    tables = {r[0] for r in mig.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "duplicate_merges" in tables
     assert mig.execute("SELECT favorite FROM items WHERE id = 'keep-v6'").fetchone()["favorite"] == 1
     assert mig.execute("SELECT op, batch_id FROM file_ops WHERE id = 'op-v6'").fetchone()["batch_id"] == ""
     mig.close()
@@ -1545,3 +1548,187 @@ def test_batch_partial_failures_junk_candidates_and_retention_purge(tmp_path: Pa
 
 
 
+
+
+def test_duplicates_grouping_keep_suggestion_merge_and_undo_restore(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    (lib / "01_Assets" / "Brushes").mkdir(parents=True)
+    (lib / "00_Active" / "PosterWork").mkdir(parents=True)
+    (lib / "Downloads").mkdir(parents=True)
+    (lib / "Misc").mkdir(parents=True)
+
+    # Group A (biggest wasted space): identical 12 KB bytes in Downloads vs 01_Assets vs root
+    # Make Downloads copy favorited so it wins keep-suggestion #1 despite path
+    big_bytes = b"BIG-ASSET-" * 1300
+    (lib / "Downloads" / "hero_dup.bin").write_bytes(big_bytes)
+    (lib / "01_Assets" / "Brushes" / "hero_dup_clean.bin").write_bytes(big_bytes)
+    (lib / "hero_dup_root.bin").write_bytes(big_bytes)
+
+    # Group B (medium): same bytes in 01_Assets vs Downloads, non-fav, 01_Assets wins over loose/download
+    med_bytes = b"MED-ASSET-" * 500
+    (lib / "Downloads" / "texture_a.bin").write_bytes(med_bytes)
+    (lib / "01_Assets" / "Brushes" / "texture_b.bin").write_bytes(med_bytes)
+
+    # Group C (metadata + oldest tie-break): two files in 00_Active vs Misc -> 00_Active wins;
+    # and in same tier, oldest mtime wins
+    small_bytes = b"SMALL-ASSET-" * 100
+    p_old = lib / "Misc" / "old_copy.bin"
+    p_new = lib / "Misc" / "new_copy.bin"
+    p_old.write_bytes(small_bytes)
+    p_new.write_bytes(small_bytes)
+    os.utime(p_old, (1_600_000_000, 1_600_000_000))
+    os.utime(p_new, (1_700_000_000, 1_700_000_000))
+
+    # Group D (trivial license + zero-byte duplicates): must sort LAST
+    (lib / "01_Assets" / "Brushes" / "README.txt").write_text("hi", encoding="utf-8")
+    (lib / "Downloads" / "README.txt").write_text("hi", encoding="utf-8")
+    (lib / "00_Active" / "PosterWork" / "empty_a.bin").write_bytes(b"")
+    (lib / "Downloads" / "empty_b.bin").write_bytes(b"")
+
+    cfg = _write_cfg_with_write(tmp_path, lib, enabled=True)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+        items = {i["rel_path"]: i for i in client.get("/api/items").json()["items"]}
+
+        # Mark Downloads/hero_dup.bin as favorite; give hero_dup_clean.bin + hero_dup_root.bin distinct tags & group
+        fav_id = items["Downloads/hero_dup.bin"]["id"]
+        clean_id = items["01_Assets/Brushes/hero_dup_clean.bin"]["id"]
+        root_id = items["hero_dup_root.bin"]["id"]
+
+        grp = client.post("/api/groups", json={"type": "pack", "name": "Hero Pack"}).json()
+        client.patch("/api/items", json={"ids": [fav_id], "favorite": True, "add_tags": ["keep-tag"]})
+        client.patch("/api/items", json={"ids": [clean_id], "add_tags": ["vintage", "brush"], "review": "reviewed"})
+        client.patch("/api/items", json={"ids": [root_id], "add_tags": ["root-extra"]})
+        client.post(f"/api/groups/{grp['id']}/items", json={"item_ids": [clean_id]})
+
+        dups = client.get("/api/duplicates").json()
+        groups = dups["groups"]
+        assert dups["group_count"] == 5
+
+        # Non-trivial sorted biggest wasted space first; trivial README & zero-byte sorted LAST
+        assert groups[0]["copy_size"] == len(big_bytes)
+        assert groups[0]["reclaimable_bytes"] == 2 * len(big_bytes)
+        assert groups[0]["is_trivial"] is False
+        assert groups[-2]["is_trivial"] is True
+        assert groups[-1]["is_trivial"] is True
+
+        # Keep suggestion #1: favorite wins over reviewed/path
+        assert groups[0]["suggested_keep_id"] == fav_id
+
+        # Keep suggestion #3: 01_Assets beats Downloads
+        g_med = next(g for g in groups if g["copy_size"] == len(med_bytes))
+        assert g_med["suggested_keep_id"] == items["01_Assets/Brushes/texture_b.bin"]["id"]
+
+        # Keep suggestion #4: oldest mtime wins tie
+        g_small = next(g for g in groups if g["copy_size"] == len(small_bytes))
+        assert g_small["suggested_keep_id"] == items["Misc/old_copy.bin"]["id"]
+
+        # Override suggested keep in Group A to test merge + favorite propagation onto clean_id!
+        res = client.post(
+            "/api/duplicates/resolve",
+            json={"groups": [{"keep_id": clean_id, "trash_ids": [fav_id, root_id]}]},
+        )
+        assert res.status_code == 200
+        rdata = res.json()
+        batch_id = rdata["batch_id"]
+        assert len(rdata["trashed"]) == 2
+        assert not (lib / "Downloads" / "hero_dup.bin").exists()
+        assert not (lib / "hero_dup_root.bin").exists()
+        assert (lib / "01_Assets" / "Brushes" / "hero_dup_clean.bin").exists()
+
+        # Verify kept copy received merged tags + favorite from trashed copies
+        kept_after = client.get(f"/api/items/{clean_id}").json()
+        assert kept_after["favorite"] is True
+        assert set(kept_after["tags"]) >= {"vintage", "brush", "keep-tag", "root-extra"}
+
+        # Verify Undo/Restore via batch_id restores BOTH files AND reverses the metadata merge on clean_id!
+        undo_res = client.post("/api/trash/restore", json={"batch_id": batch_id})
+        assert undo_res.status_code == 200
+        assert len(undo_res.json()["restored"]) == 2
+        assert (lib / "Downloads" / "hero_dup.bin").exists()
+        assert (lib / "hero_dup_root.bin").exists()
+
+        kept_reverted = client.get(f"/api/items/{clean_id}").json()
+        assert kept_reverted["favorite"] is False
+        assert set(kept_reverted["tags"]) == {"vintage", "brush"}
+        assert client.get(f"/api/items/{fav_id}").json()["favorite"] is True
+
+        # Bulk resolve remaining non-trivial groups in one batch -> single batch Undo restores all
+        res_bulk = client.post(
+            "/api/duplicates/resolve",
+            json={
+                "groups": [
+                    {"keep_id": g_med["suggested_keep_id"], "trash_ids": [i["id"] for i in g_med["items"] if i["id"] != g_med["suggested_keep_id"]]},
+                    {"keep_id": g_small["suggested_keep_id"], "trash_ids": [i["id"] for i in g_small["items"] if i["id"] != g_small["suggested_keep_id"]]},
+                ]
+            },
+        )
+        assert res_bulk.status_code == 200
+        bulk_batch = res_bulk.json()["batch_id"]
+        assert len(res_bulk.json()["trashed"]) == 2
+        assert client.post("/api/trash/restore", json={"batch_id": bulk_batch}).status_code == 200
+        assert (lib / "Downloads" / "texture_a.bin").exists()
+        assert p_new.exists()
+
+
+def test_folder_trash_protected_refusals_and_restore(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    (lib / "00_Active" / "SubProject").mkdir(parents=True)
+    (lib / "01_Assets" / "Brushes" / "ThrowawayPack" / "Nested").mkdir(parents=True)
+    (lib / "_Zip_Backups").mkdir(parents=True)
+    (lib / "_Software_Installers").mkdir(parents=True)
+
+    (lib / "00_Active" / "rough.png").write_bytes(b"r")
+    (lib / "00_Active" / "SubProject" / "idea.png").write_bytes(b"i")
+    (lib / "01_Assets" / "Brushes" / "keep.abr").write_bytes(b"keep")
+    (lib / "01_Assets" / "Brushes" / "ThrowawayPack" / "pack_a.txt").write_bytes(b"a")
+    (lib / "01_Assets" / "Brushes" / "ThrowawayPack" / "Nested" / "pack_b.txt").write_bytes(b"b")
+    (lib / "_Zip_Backups" / "archive.zip").write_bytes(b"z")
+
+    cfg = _write_cfg_with_write(tmp_path, lib, enabled=True)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+
+        # Check protected flags and total_size on GET /api/folders
+        folders = {f["path"]: f for f in client.get("/api/folders").json()["folders"]}
+        assert folders[""]["protected"] is True
+        assert folders["00_Active"]["protected"] is True
+        assert folders["01_Assets"]["protected"] is True
+        assert folders["01_Assets/Brushes"]["protected"] is True
+        assert folders["00_Active/SubProject"]["protected"] is True
+        assert folders["_Zip_Backups"]["protected"] is True
+        assert folders["01_Assets/Brushes/ThrowawayPack"]["protected"] is False
+        assert folders["01_Assets/Brushes/ThrowawayPack"]["total_count"] == 2
+        assert folders["01_Assets/Brushes/ThrowawayPack"]["total_size"] == 2
+
+        # Server-side refusals for all protected folders
+        for blocked in (
+            "",
+            "/",
+            "00_Active",
+            "01_Assets",
+            "01_Assets/Brushes",
+            "00_Active/SubProject",
+            "_Zip_Backups",
+            "_Software_Installers",
+            "_Stash_Trash",
+        ):
+            bad = client.post("/api/trash", json={"folder": blocked})
+            assert bad.status_code in (400, 403), f"Expected refusal for {blocked!r}, got {bad.status_code}"
+
+        # Valid deep pack folder trashes all nested files cleanly and restores whole folder structure back
+        ok = client.post("/api/trash", json={"folder": "01_Assets/Brushes/ThrowawayPack"})
+        assert ok.status_code == 200
+        ok_data = ok.json()
+        assert len(ok_data["trashed"]) == 2
+        assert not (lib / "01_Assets" / "Brushes" / "ThrowawayPack" / "pack_a.txt").exists()
+        assert not (lib / "01_Assets" / "Brushes" / "ThrowawayPack" / "Nested" / "pack_b.txt").exists()
+        assert (lib / "01_Assets" / "Brushes" / "keep.abr").exists()
+
+        rest = client.post("/api/trash/restore", json={"batch_id": ok_data["batch_id"]})
+        assert rest.status_code == 200
+        assert len(rest.json()["restored"]) == 2
+        assert (lib / "01_Assets" / "Brushes" / "ThrowawayPack" / "pack_a.txt").read_bytes() == b"a"
+        assert (lib / "01_Assets" / "Brushes" / "ThrowawayPack" / "Nested" / "pack_b.txt").read_bytes() == b"b"

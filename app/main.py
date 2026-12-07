@@ -26,7 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.background import BackgroundTask
 
-from . import db, junk, scanner, suggestions, writer
+from . import db, duplicates, junk, scanner, suggestions, writer
 from .previews import list_zip_members, thumb_paths
 from .scanner import DEFAULT_EXCLUDES, scan_all
 
@@ -301,6 +301,15 @@ class TrashEmptyRequest(BaseModel):
 class JunkDismissRequest(BaseModel):
     key: str | None = None
     reset: bool = False
+
+
+class DuplicateResolveGroup(BaseModel):
+    keep_id: str
+    trash_ids: list[str] = Field(min_length=1, max_length=500)
+
+
+class DuplicateResolveRequest(BaseModel):
+    groups: list[DuplicateResolveGroup] = Field(min_length=1, max_length=1000)
 
 
 def _resolve_item_file(conn: Any, item_id: str) -> tuple[Path, str]:
@@ -963,6 +972,14 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
         _require_write()
         with db_lock:
             folders = db.list_folders(conn, root_id=write_root_id)
+        for f in folders:
+            reason = writer.get_protected_folder_reason(
+                f["path"],
+                excludes=cfg["exclude"],
+                trash_dir=cfg["write"]["trash_dir"],
+            )
+            f["protected"] = reason is not None
+            f["protected_reason"] = reason
         return {"write_enabled": True, "folders": folders}
 
     @app.post("/api/upload/suggest")
@@ -1178,6 +1195,8 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 )
             except writer.WriterError as exc:
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            if not ids and not folder_files:
+                raise HTTPException(status_code=400, detail="Folder contains no files to move to Trash")
 
         with db_lock:
             snaps: dict[str, dict[str, Any]] = {}
@@ -1387,14 +1406,25 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
         ops: list[dict[str, Any]] = []
         failed: list[dict[str, str]] = []
         restore_batch_id = str(uuid.uuid4())
+        restored_batches: set[str] = set()
+        restored_item_ids: set[str] = set()
 
         for t in targets:
             try:
                 item, rop = _restore_one_trash_row(t, restore_batch_id)
                 restored_items.append(item)
                 ops.append(rop)
+                restored_batches.add(t["batch_id"])
+                restored_item_ids.add(t["item_id"])
             except writer.WriterError as exc:
                 failed.append({"id": t["id"], "error": str(exc)})
+
+        reverted_keep_items: list[dict[str, Any]] = []
+        if restored_batches:
+            with db_lock:
+                keep_ids = db.reverse_duplicate_merges_for_restore(conn, restored_batches, restored_item_ids)
+                if keep_ids:
+                    reverted_keep_items = db._fetch_by_ids(conn, keep_ids)
 
         requested = len(payload.trash_ids or []) + len(payload.op_ids or [])
         if payload.batch_id and not targets:
@@ -1408,6 +1438,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
         return {
             "restored": restored_items,
             "items": restored_items,
+            "reverted_keep_items": reverted_keep_items,
             "ops": ops,
             "failed": failed,
         }
@@ -1486,6 +1517,143 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 db.set_meta(conn, "junk_dismissed", cur)
             return {"dismissed_count": len(cur)}
 
+    @app.get("/api/duplicates")
+    def get_duplicates_route() -> dict[str, Any]:
+        rid = _pick_write_root_id() if cfg["write"]["enabled"] else None
+        with db_lock:
+            return duplicates.find_duplicate_groups(
+                conn,
+                root_id=rid,
+                trash_dir=cfg["write"]["trash_dir"],
+                loose_folders=cfg["write"]["loose_folders"],
+                hydrate_items_fn=db._hydrate_items,
+            )
+
+    @app.post("/api/duplicates/resolve")
+    def resolve_duplicates_route(payload: DuplicateResolveRequest) -> dict[str, Any]:
+        target_root_id = _require_write()
+        batch_id = str(uuid.uuid4())
+        batch_slug = f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H%M%S')}-{batch_id[:8]}"
+        trash_dir = cfg["write"]["trash_dir"]
+
+        # Pre-validate and snapshot all groups cleanly under db_lock
+        plan: list[tuple[str, list[dict[str, Any]]]] = []
+        failed: list[dict[str, str]] = []
+        seen_trash_ids: set[str] = set()
+
+        with db_lock:
+            for grp in payload.groups:
+                keep_id = grp.keep_id
+                clean_tids = [tid for tid in dict.fromkeys(grp.trash_ids) if tid != keep_id and tid not in seen_trash_ids]
+                if not clean_tids:
+                    raise HTTPException(status_code=400, detail="At least one duplicate copy distinct from keep_id is required")
+                keep_row = conn.execute(
+                    "SELECT id, root_id, hash, availability FROM items WHERE id = ?",
+                    (keep_id,),
+                ).fetchone()
+                if not keep_row:
+                    raise HTTPException(status_code=404, detail=f"Kept item not found: {keep_id}")
+                if keep_row["availability"] != "present":
+                    raise HTTPException(status_code=400, detail="Kept item must be present")
+                if not keep_row["hash"]:
+                    raise HTTPException(status_code=400, detail="Kept item has no SHA-256 hash")
+                if keep_row["root_id"] != target_root_id:
+                    raise HTTPException(status_code=403, detail="Kept item belongs to a read-only root")
+
+                snaps: list[dict[str, Any]] = []
+                for tid in clean_tids:
+                    snap = db.snapshot_item_metadata(conn, tid)
+                    if not snap:
+                        failed.append({"id": tid, "error": "Item not found"})
+                        continue
+                    if snap["root_id"] != target_root_id:
+                        failed.append({"id": tid, "error": "Item belongs to a read-only root"})
+                        continue
+                    if snap.get("hash") != keep_row["hash"]:
+                        raise HTTPException(status_code=400, detail=f"Item {tid} does not share the same hash as {keep_id}")
+                    seen_trash_ids.add(tid)
+                    snaps.append(snap)
+                if snaps:
+                    plan.append((keep_id, snaps))
+
+        trashed_rows: list[dict[str, Any]] = []
+        ops: list[dict[str, Any]] = []
+        merges: list[dict[str, Any]] = []
+        kept_ids: list[str] = []
+        total_bytes = 0
+
+        for keep_id, snaps in plan:
+            group_trashed_snaps: list[dict[str, Any]] = []
+            for snap in snaps:
+                tid = snap["id"]
+                try:
+                    trash_rel, size, _mtime_ns = writer.trash_file(
+                        cfg["write"]["root"],
+                        snap["rel_path"],
+                        batch_slug,
+                        trash_dir=trash_dir,
+                        excludes=cfg["exclude"],
+                        uid=cfg["write"]["puid"],
+                        gid=cfg["write"]["pgid"],
+                    )
+                except writer.WriterError as exc:
+                    failed.append({"id": tid, "error": str(exc)})
+                    continue
+
+                with db_lock:
+                    op = db.record_file_op(
+                        conn,
+                        op="trash",
+                        src=snap["rel_path"],
+                        dst=trash_rel,
+                        item_id=tid,
+                        batch_id=batch_id,
+                    )
+                    tr = db.record_trash_item(
+                        conn,
+                        batch_id=batch_id,
+                        op_id=op["id"],
+                        item_id=tid,
+                        root_id=snap["root_id"],
+                        orig_rel_path=snap["rel_path"],
+                        trash_rel_path=trash_rel,
+                        title=snap["title"],
+                        ext=snap["ext"],
+                        size=size,
+                        metadata=snap,
+                    )
+                    db.remove_item_from_catalog(conn, tid)
+                trashed_rows.append(tr)
+                ops.append(op)
+                total_bytes += size
+                group_trashed_snaps.append(snap)
+
+            if group_trashed_snaps:
+                with db_lock:
+                    merge_rec = db.merge_duplicate_metadata(
+                        conn,
+                        batch_id=batch_id,
+                        keep_item_id=keep_id,
+                        source_snaps=group_trashed_snaps,
+                    )
+                if merge_rec:
+                    merges.append(merge_rec)
+                kept_ids.append(keep_id)
+
+        with db_lock:
+            kept_items = db._fetch_by_ids(conn, kept_ids) if kept_ids else []
+
+        return {
+            "batch_id": batch_id,
+            "batch_slug": batch_slug,
+            "kept_items": kept_items,
+            "merges": merges,
+            "trashed": trashed_rows,
+            "failed": failed,
+            "ops": ops,
+            "total_bytes": total_bytes,
+        }
+
     @app.get("/api/organize/suggestions")
     def organize_suggestions(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
         _require_write()
@@ -1545,6 +1713,7 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
             except writer.WriterError as exc:
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
             with db_lock:
+                db.reverse_duplicate_merges_for_restore(conn, [tr["batch_id"]], {tr["item_id"]})
                 orig_op = db.get_file_op(conn, op_id)
             return {"status": "undone", "op": orig_op, "undo_op": undo_op, "item": updated_item}
 
