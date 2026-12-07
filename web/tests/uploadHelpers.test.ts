@@ -2,10 +2,15 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { FolderInfo, UploadSuggestionResponse } from "../src/api.ts";
 import {
+  CF_REMOTE_WARN_BYTES,
   applySuggestionToDraft,
   filterFolders,
+  formatUploadError,
+  getProtectedFolderReasonClient,
+  isOversizedForRemote,
   joinDestinationPath,
   mergeTagsNormalized,
+  requiresTypedFolderConfirm,
   topQuickFolders,
 } from "../src/uploadHelpers.ts";
 
@@ -85,5 +90,24 @@ describe("uploadHelpers", () => {
     assert.equal(forced.folder, "Textures/Halftone");
     assert.deepEqual(forced.tags, ["vip", "halftone", "grain"]);
     assert.deepEqual(mergeTagsNormalized(["Brush ", "brush"], ["INK"]), ["brush", "ink"]);
+  });
+
+  it("detects >95MB files, formats 413/drop errors clearly, and guards protected folders", () => {
+    assert.equal(isOversizedForRemote(CF_REMOTE_WARN_BYTES), false);
+    assert.equal(isOversizedForRemote(CF_REMOTE_WARN_BYTES + 1), true);
+    assert.match(formatUploadError(413, "Payload Too Large", 105 * 1024 * 1024), /100 MB.*home.*Wi-Fi/i);
+    assert.match(formatUploadError(0, "", 98 * 1024 * 1024), /100 MB.*home.*Wi-Fi/i);
+
+    assert.ok(getProtectedFolderReasonClient(""));
+    assert.ok(getProtectedFolderReasonClient("00_Active"));
+    assert.ok(getProtectedFolderReasonClient("01_Assets"));
+    assert.ok(getProtectedFolderReasonClient("01_Assets/Brushes"));
+    assert.ok(getProtectedFolderReasonClient("_Zip_Backups"));
+    assert.ok(getProtectedFolderReasonClient("_Software_Installers"));
+    assert.ok(getProtectedFolderReasonClient("_Stash_Trash"));
+    assert.equal(getProtectedFolderReasonClient("01_Assets/Brushes/ThrowawayPack"), null);
+
+    assert.equal(requiresTypedFolderConfirm(100), false);
+    assert.equal(requiresTypedFolderConfirm(101), true);
   });
 });

@@ -68,16 +68,21 @@ import { GroupBanner, GroupsDirectory } from "./GroupsView.tsx";
 import { Inspector, KindGlyph } from "./Inspector.tsx";
 import { MoveDialog } from "./MoveDialog.tsx";
 import { OrganizeQueue } from "./OrganizeQueue.tsx";
-import { FolderPlus, Sparkles, Tag, Trash2 } from "lucide-react";
+import { CopyCheck, FolderPlus, Sparkles, Tag, Trash2 } from "lucide-react";
 import { CleanupView } from "./CleanupView.tsx";
+import { DuplicatesView } from "./DuplicatesView.tsx";
 import { TrashPanel } from "./TrashPanel.tsx";
 import {
   dismissJunkGroup,
   emptyTrash,
+  fetchDuplicates,
   fetchJunkCandidates,
   fetchTrash,
+  resolveDuplicates,
   restoreTrash,
   trashItems,
+  type DuplicateGroup,
+  type DuplicatesResponse,
   type JunkGroup,
   type TrashResponse,
 } from "./api.ts";
@@ -90,6 +95,7 @@ import {
   toggleSelectedId,
   type TrashUndoToast,
 } from "./selectionHelpers.ts";
+import { getProtectedFolderReasonClient, requiresTypedFolderConfirm } from "./uploadHelpers.ts";
 import { UploadView } from "./UploadView.tsx";
 import { mergeUpdatedItems, resolveInspectorNav, type InspectorPin } from "./inspectorSession.ts";
 
@@ -172,7 +178,7 @@ export default function App() {
   const [backingUp, setBackingUp] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  const [inboxTab, setInboxTab] = useState<"triage" | "organize" | "cleanup">("triage");
+  const [inboxTab, setInboxTab] = useState<"triage" | "organize" | "cleanup" | "duplicates">("triage");
   const [orgSuggestions, setOrgSuggestions] = useState<OrganizeSuggestion[]>([]);
   const [orgLoading, setOrgLoading] = useState(false);
   const [orgSkippedCount, setOrgSkippedCount] = useState(0);
@@ -193,6 +199,25 @@ export default function App() {
   const [junkBusyKey, setJunkBusyKey] = useState<string | null>(null);
   const [pickSubsetGroup, setPickSubsetGroup] = useState<JunkGroup | null>(null);
   const [pickSubsetIds, setPickSubsetIds] = useState<string[]>([]);
+  const [dupsData, setDupsData] = useState<DuplicatesResponse | null>(null);
+  const [dupsLoading, setDupsLoading] = useState(false);
+  const [dupsBusy, setDupsBusy] = useState(false);
+  const [dupPickModal, setDupPickModal] = useState<{
+    group: DuplicateGroup;
+    keepItem: Item;
+    selectedTrashIds: string[];
+  } | null>(null);
+  const [dupResolveConfirm, setDupResolveConfirm] = useState<{
+    title: string;
+    subtitle: string;
+    paths: string[];
+    extraCount: number;
+    payload: { keep_id: string; trash_ids: string[] }[];
+  } | null>(null);
+  const [trashFolderModal, setTrashFolderModal] = useState<FolderInfo | null>(null);
+  const [trashFolderTypedName, setTrashFolderTypedName] = useState("");
+  const [trashFolderBusy, setTrashFolderBusy] = useState(false);
+  const [foldersRefreshKey, setFoldersRefreshKey] = useState(0);
   const [selectWarning, setSelectWarning] = useState<string | null>(null);
   const [trashModalTargets, setTrashModalTargets] = useState<{
     items: Item[];
@@ -257,6 +282,18 @@ export default function App() {
     }
   }, []);
 
+  const refreshDuplicates = useCallback(async () => {
+    setDupsLoading(true);
+    try {
+      const res = await fetchDuplicates();
+      setDupsData(res);
+    } catch {
+      setDupsData(null);
+    } finally {
+      setDupsLoading(false);
+    }
+  }, []);
+
   const refreshTrash = useCallback(async () => {
     setTrashLoading(true);
     setTrashError(null);
@@ -274,8 +311,17 @@ export default function App() {
     if (query.view === "inbox" && appState?.write_enabled) {
       void refreshOrganize();
       void refreshJunk();
+      void refreshDuplicates();
     }
-  }, [query.view, appState?.write_enabled, refreshOrganize, refreshJunk]);
+  }, [query.view, appState?.write_enabled, refreshOrganize, refreshJunk, refreshDuplicates]);
+
+  useEffect(() => {
+    if (query.group_id && appState?.write_enabled) {
+      void fetchFolders()
+        .then((res) => setMoveFolders(res.folders))
+        .catch(() => {});
+    }
+  }, [query.group_id, appState?.write_enabled, foldersRefreshKey]);
 
   useEffect(() => {
     if (!undoToast) return;
@@ -573,10 +619,12 @@ export default function App() {
         }
         await loadData(query, true);
         if (appState?.write_enabled) {
+          setFoldersRefreshKey((k) => k + 1);
           void refreshTrash();
           if (query.view === "inbox") {
             void refreshOrganize();
             void refreshJunk();
+            void refreshDuplicates();
           }
         }
       } catch (e) {
@@ -585,7 +633,7 @@ export default function App() {
         setUndoBusyId(null);
       }
     },
-    [inspectorOpen, activeItem, pinInspectedItem, loadData, query, appState?.write_enabled, refreshOrganize, refreshTrash, refreshJunk]
+    [inspectorOpen, activeItem, pinInspectedItem, loadData, query, appState?.write_enabled, refreshOrganize, refreshTrash, refreshJunk, refreshDuplicates]
   );
 
   const openSettings = useCallback(
@@ -612,6 +660,110 @@ export default function App() {
     },
     []
   );
+
+  const requestTrashFolder = useCallback(
+    (folder: FolderInfo) => {
+      const reason = folder.protected
+        ? folder.protected_reason || "Cannot trash protected folder"
+        : getProtectedFolderReasonClient(folder.path, appState?.trash_dir);
+      if (reason) {
+        setError(reason);
+        return;
+      }
+      setTrashFolderTypedName("");
+      setTrashFolderModal(folder);
+    },
+    [appState?.trash_dir]
+  );
+
+  const confirmTrashFolder = useCallback(async () => {
+    if (!trashFolderModal) return;
+    const f = trashFolderModal;
+    setTrashFolderBusy(true);
+    try {
+      const res = await trashItems({ folder: f.path });
+      setTrashFolderModal(null);
+      setTrashFolderTypedName("");
+      if (res.failed.length > 0) {
+        setError(`Moved ${res.trashed.length} files from ${f.path} to Trash; ${res.failed.length} failed.`);
+      }
+      if (res.trashed.length > 0) {
+        setUndoToast(makeTrashUndoToast(res.batch_id, res.trashed.length));
+      }
+      setFoldersRefreshKey((k) => k + 1);
+      await loadData(query, true);
+      if (appState?.write_enabled && query.view === "inbox") {
+        void refreshJunk();
+        void refreshOrganize();
+        void refreshDuplicates();
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to trash folder");
+    } finally {
+      setTrashFolderBusy(false);
+    }
+  }, [trashFolderModal, loadData, query, appState?.write_enabled, refreshJunk, refreshOrganize, refreshDuplicates]);
+
+  const openResolveGroupConfirm = useCallback(
+    (_group: DuplicateGroup, keepItem: Item, redundant: Item[]) => {
+      if (redundant.length === 0) return;
+      const totalBytes = redundant.reduce((acc, it) => acc + (it.size || 0), 0);
+      setDupResolveConfirm({
+        title: `Trash ${redundant.length} duplicate ${redundant.length === 1 ? "copy" : "copies"} (${formatBytes(totalBytes)})?`,
+        subtitle: `Keeping ${keepItem.rel_path}. Tags, groups, and favorite status from trashed copies will merge onto the kept copy and reverse if you Undo.`,
+        paths: redundant.slice(0, 6).map((it) => it.rel_path),
+        extraCount: Math.max(0, redundant.length - 6),
+        payload: [{ keep_id: keepItem.id, trash_ids: redundant.map((it) => it.id) }],
+      });
+    },
+    []
+  );
+
+  const openResolveAllConfirm = useCallback((data: DuplicatesResponse) => {
+    const payload = data.groups
+      .map((g) => ({
+        keep_id: g.suggested_keep_id,
+        trash_ids: g.items.filter((i) => i.id !== g.suggested_keep_id).map((i) => i.id),
+      }))
+      .filter((p) => p.trash_ids.length > 0);
+    if (payload.length === 0) return;
+    const allPaths = data.groups.flatMap((g) =>
+      g.items.filter((i) => i.id !== g.suggested_keep_id).map((i) => i.rel_path)
+    );
+    setDupResolveConfirm({
+      title: `Resolve all ${data.group_count} duplicate groups (${allPaths.length} files, ${formatBytes(data.total_reclaimable_bytes)})?`,
+      subtitle:
+        "Every group keeps its Suggested keep copy, merges tags/groups/favorites onto it, and moves the other copies to Trash in one undoable batch.",
+      paths: allPaths.slice(0, 6),
+      extraCount: Math.max(0, allPaths.length - 6),
+      payload,
+    });
+  }, []);
+
+  const confirmResolveDuplicates = useCallback(async () => {
+    if (!dupResolveConfirm) return;
+    setDupsBusy(true);
+    try {
+      const res = await resolveDuplicates(dupResolveConfirm.payload);
+      setDupResolveConfirm(null);
+      setDupPickModal(null);
+      if (res.failed.length > 0) {
+        setError(`Moved ${res.trashed.length} duplicates to Trash; ${res.failed.length} failed.`);
+      }
+      if (res.trashed.length > 0) {
+        setUndoToast(makeTrashUndoToast(res.batch_id, res.trashed.length));
+      }
+      setFoldersRefreshKey((k) => k + 1);
+      await Promise.all([loadData(query, true), refreshDuplicates()]);
+      if (appState?.write_enabled && query.view === "inbox") {
+        void refreshJunk();
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to resolve duplicates");
+    } finally {
+      setDupsBusy(false);
+    }
+  }, [dupResolveConfirm, loadData, query, refreshDuplicates, appState?.write_enabled, refreshJunk]);
 
   const confirmTrash = useCallback(async () => {
     if (!trashModalTargets) return;
@@ -644,18 +796,20 @@ export default function App() {
           setSelectedIds((prev) => prev.filter((id) => !trashedSet.has(id)));
         }
       }
+      setFoldersRefreshKey((k) => k + 1);
       onAfterTrash?.();
       await loadData(query, true);
       if (appState?.write_enabled && query.view === "inbox") {
         void refreshJunk();
         void refreshOrganize();
+        void refreshDuplicates();
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to move items to Trash");
     } finally {
       setTrashBusy(false);
     }
-  }, [trashModalTargets, prevId, nextId, activeItem, loadData, query, appState?.write_enabled, refreshJunk, refreshOrganize]);
+  }, [trashModalTargets, prevId, nextId, activeItem, loadData, query, appState?.write_enabled, refreshJunk, refreshOrganize, refreshDuplicates]);
 
   const handleUndoTrashToast = useCallback(async () => {
     if (!undoToast) return;
@@ -666,18 +820,20 @@ export default function App() {
       if (res.failed.length > 0) {
         setError(`Restored ${res.restored.length} items; ${res.failed.length} failed.`);
       }
+      setFoldersRefreshKey((k) => k + 1);
       await loadData(query, true);
       if (appState?.write_enabled) {
         void refreshTrash();
         if (query.view === "inbox") {
           void refreshJunk();
           void refreshOrganize();
+          void refreshDuplicates();
         }
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to undo Trash");
     }
-  }, [undoToast, loadData, query, appState?.write_enabled, refreshTrash, refreshJunk, refreshOrganize]);
+  }, [undoToast, loadData, query, appState?.write_enabled, refreshTrash, refreshJunk, refreshOrganize, refreshDuplicates]);
 
   const handleDismissJunk = useCallback(
     async (group: JunkGroup) => {
@@ -712,10 +868,14 @@ export default function App() {
         if (res.failed.length > 0) {
           setTrashError(`Restored ${res.restored.length}; ${res.failed.length} failed.`);
         }
+        setFoldersRefreshKey((k) => k + 1);
         await Promise.all([refreshTrash(), loadData(query, true)]);
         if (appState?.write_enabled) {
           void fetchFileOps(40).then((r) => setFileOps(r.ops)).catch(() => {});
-          if (query.view === "inbox") void refreshJunk();
+          if (query.view === "inbox") {
+            void refreshJunk();
+            void refreshDuplicates();
+          }
         }
       } catch (e) {
         setTrashError(e instanceof Error ? e.message : "Failed to restore from Trash");
@@ -723,7 +883,7 @@ export default function App() {
         setTrashPanelBusy(false);
       }
     },
-    [refreshTrash, loadData, query, appState?.write_enabled, refreshJunk]
+    [refreshTrash, loadData, query, appState?.write_enabled, refreshJunk, refreshDuplicates]
   );
 
   const handleEmptyTrash = useCallback(
@@ -1771,6 +1931,19 @@ export default function App() {
                 <Sparkles className="w-3.5 h-3.5" />
                 Cleanup ({junkGroups.length})
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setInboxTab("duplicates");
+                  void refreshDuplicates();
+                }}
+                className={`min-h-[40px] md:min-h-8 inline-flex items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors ${
+                  inboxTab === "duplicates" ? "bg-zinc-800 text-amber-300" : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <CopyCheck className="w-3.5 h-3.5" />
+                Duplicates ({dupsData?.group_count ?? 0})
+              </button>
             </div>
           )}
 
@@ -1780,6 +1953,9 @@ export default function App() {
                 allTags={allTagNames}
                 allGroups={appState.groups}
                 maxUploadMb={appState.max_upload_mb}
+                trashDir={appState.trash_dir}
+                foldersRefreshKey={foldersRefreshKey}
+                onTrashFolder={requestTrashFolder}
                 onUploaded={() => loadData(query, true)}
                 onOpenItem={(it) => {
                   setQuery((p) => ({ ...p, view: "library", group_id: "" }));
@@ -1792,6 +1968,26 @@ export default function App() {
                 Uploads are disabled. Enable <code className="text-amber-300">[write]</code> in <code className="text-amber-300">stash.toml</code> to save files from the browser.
               </div>
             )
+          ) : query.view === "inbox" && !query.group_id && appState?.write_enabled && inboxTab === "duplicates" ? (
+            <DuplicatesView
+              data={dupsData}
+              loading={dupsLoading}
+              busy={dupsBusy}
+              onResolveGroup={openResolveGroupConfirm}
+              onPickGroup={(group, keepItem) =>
+                setDupPickModal({
+                  group,
+                  keepItem,
+                  selectedTrashIds: group.items.filter((i) => i.id !== keepItem.id).map((i) => i.id),
+                })
+              }
+              onResolveAll={openResolveAllConfirm}
+              onInspect={(it) => {
+                setPinnedSession(null);
+                setSelectedIds([it.id]);
+                setInspectorOpen(true);
+              }}
+            />
           ) : query.view === "inbox" && !query.group_id && appState?.write_enabled && inboxTab === "cleanup" ? (
             <CleanupView
               groups={junkGroups}
@@ -1838,14 +2034,46 @@ export default function App() {
             <>
               {query.group_id && (() => {
                 const activeGroup = (appState?.groups ?? []).find((g) => g.id === query.group_id);
-                return activeGroup ? (
+                if (!activeGroup) return null;
+                const presentItems = items.filter((i) => i.availability === "present");
+                let commonDir = "";
+                if (presentItems.length > 0) {
+                  const dirParts = presentItems.map((i) => {
+                    const idx = i.rel_path.lastIndexOf("/");
+                    return idx > 0 ? i.rel_path.slice(0, idx).split("/") : [];
+                  });
+                  let prefix = dirParts[0];
+                  for (const segs of dirParts.slice(1)) {
+                    let k = 0;
+                    while (k < prefix.length && k < segs.length && prefix[k] === segs[k]) k++;
+                    prefix = prefix.slice(0, k);
+                  }
+                  commonDir = prefix.join("/");
+                }
+                const bannerFolder: FolderInfo | null = commonDir
+                  ? moveFolders.find((f) => f.path === commonDir) ?? {
+                      path: commonDir,
+                      name: commonDir.split("/").pop() || commonDir,
+                      depth: commonDir.split("/").length,
+                      item_count: presentItems.length,
+                      total_count: presentItems.length,
+                      total_size: presentItems.reduce((a, b) => a + (b.size || 0), 0),
+                      recent_count: 0,
+                      last_used: 0,
+                    }
+                  : null;
+                return (
                   <GroupBanner
                     group={activeGroup}
+                    writeEnabled={Boolean(appState?.write_enabled)}
+                    bannerFolder={bannerFolder}
+                    trashDir={appState?.trash_dir}
+                    onTrashFolder={requestTrashFolder}
                     onBack={() => setQuery((p) => ({ ...p, group_id: "" }))}
                     onUpdate={handlePatchGroup}
                     onDelete={handleDeleteGroup}
                   />
-                ) : null;
+                );
               })()}
 
               {loading && items.length === 0 ? (
@@ -2498,19 +2726,34 @@ export default function App() {
             </div>
 
             {appState?.write_enabled && (
-              <button
-                type="button"
-                onClick={() => {
-                  backupDialogRef.current?.close();
-                  setInboxTab("cleanup");
-                  setQuery((p) => ({ ...p, view: "inbox", group_id: "" }));
-                  void refreshJunk();
-                }}
-                className="w-full min-h-[44px] flex items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 py-2 font-medium text-amber-300 hover:bg-zinc-800"
-              >
-                <Sparkles className="w-4 h-4" />
-                Open Junk Finder (Cleanup)
-              </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    backupDialogRef.current?.close();
+                    setInboxTab("cleanup");
+                    setQuery((p) => ({ ...p, view: "inbox", group_id: "" }));
+                    void refreshJunk();
+                  }}
+                  className="w-full min-h-[44px] flex items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 py-2 px-3 font-medium text-amber-300 hover:bg-zinc-800"
+                >
+                  <Sparkles className="w-4 h-4 shrink-0" />
+                  <span>Junk Finder</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    backupDialogRef.current?.close();
+                    setInboxTab("duplicates");
+                    setQuery((p) => ({ ...p, view: "inbox", group_id: "" }));
+                    void refreshDuplicates();
+                  }}
+                  className="w-full min-h-[44px] flex items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 py-2 px-3 font-medium text-amber-300 hover:bg-zinc-800"
+                >
+                  <CopyCheck className="w-4 h-4 shrink-0" />
+                  <span>Duplicates ({dupsData?.group_count ?? 0})</span>
+                </button>
+              </div>
             )}
 
             {appState?.last_scheduled_scan_finished && (
@@ -2719,6 +2962,8 @@ export default function App() {
         items={moveTarget?.items ?? []}
         folders={moveFolders}
         initialFolder={moveTarget?.initialFolder ?? ""}
+        trashDir={appState?.trash_dir}
+        onTrashFolder={requestTrashFolder}
         onClose={() => setMoveTarget(null)}
         onMoved={handleMoveSuccess}
       />
@@ -3037,6 +3282,217 @@ export default function App() {
                 </button>
               </div>
             </div>
+          </div>
+        );
+      })()}
+
+      {/* Pick duplicate copies modal */}
+      {dupPickModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Pick duplicate copies to move to Trash"
+          className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/75 p-3"
+        >
+          <div className="w-full max-w-lg rounded-xl border border-zinc-800 bg-zinc-950 p-4 space-y-3 text-xs shadow-2xl">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="text-sm font-medium text-zinc-100">Pick duplicate copies to trash</h2>
+                <p className="text-[11px] text-zinc-400 truncate">Keeping: {dupPickModal.keepItem.rel_path}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDupPickModal(null)}
+                aria-label="Close pick duplicates dialog"
+                className="p-1.5 text-zinc-400 hover:text-zinc-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="max-h-64 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-900 divide-y divide-zinc-800/70">
+              {dupPickModal.group.items.map((it) => {
+                const isKeep = it.id === dupPickModal.keepItem.id;
+                const checked = dupPickModal.selectedTrashIds.includes(it.id);
+                return (
+                  <label
+                    key={it.id}
+                    className={`flex items-center gap-2.5 px-2.5 py-2 min-h-[44px] ${
+                      isKeep ? "opacity-60 cursor-not-allowed bg-amber-500/10" : "cursor-pointer hover:bg-zinc-800/60"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={isKeep}
+                      checked={!isKeep && checked}
+                      onChange={() => {
+                        if (isKeep) return;
+                        setDupPickModal((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                selectedTrashIds: prev.selectedTrashIds.includes(it.id)
+                                  ? prev.selectedTrashIds.filter((x) => x !== it.id)
+                                  : [...prev.selectedTrashIds, it.id],
+                              }
+                            : null
+                        );
+                      }}
+                      className="w-4 h-4 rounded border-zinc-600 bg-zinc-950 text-amber-500 shrink-0"
+                    />
+                    <span className="flex-1 min-w-0 font-mono text-[11px] text-zinc-200 break-all">
+                      {isKeep ? "[KEEP] " : ""}
+                      {it.rel_path}
+                    </span>
+                    <span className="shrink-0 text-[11px] text-zinc-500 tabular-nums">{formatBytes(it.size)}</span>
+                  </label>
+                );
+              })}
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDupPickModal(null)}
+                className="min-h-[44px] rounded-lg bg-zinc-800 px-4 text-zinc-200 hover:bg-zinc-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={dupPickModal.selectedTrashIds.length === 0}
+                onClick={() => {
+                  const chosen = dupPickModal.group.items.filter((i) =>
+                    dupPickModal.selectedTrashIds.includes(i.id)
+                  );
+                  openResolveGroupConfirm(dupPickModal.group, dupPickModal.keepItem, chosen);
+                }}
+                className="min-h-[44px] rounded-lg bg-red-600 px-4 font-medium text-white hover:bg-red-500 disabled:opacity-40"
+              >
+                Trash {dupPickModal.selectedTrashIds.length} selected
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Duplicate Resolve sheet */}
+      {dupResolveConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm duplicate resolution"
+          className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/75 p-3"
+        >
+          <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-4 space-y-3 text-xs shadow-2xl">
+            <div className="flex items-start gap-2.5">
+              <div className="p-2 rounded-lg bg-red-500/15 text-red-400 shrink-0">
+                <Trash2 className="w-4 h-4" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <h2 className="text-sm font-semibold text-zinc-100">{dupResolveConfirm.title}</h2>
+                <p className="text-zinc-400">{dupResolveConfirm.subtitle}</p>
+              </div>
+            </div>
+            <ul className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 space-y-1 text-[11px] text-zinc-300 max-h-44 overflow-y-auto">
+              {dupResolveConfirm.paths.map((p, idx) => (
+                <li key={idx} className="font-mono break-all">
+                  {p}
+                </li>
+              ))}
+              {dupResolveConfirm.extraCount > 0 && (
+                <li className="text-zinc-500">+ {dupResolveConfirm.extraCount} more…</li>
+              )}
+            </ul>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={dupsBusy}
+                onClick={() => setDupResolveConfirm(null)}
+                className="min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-800 px-4 font-medium text-zinc-200 hover:bg-zinc-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={dupsBusy}
+                onClick={() => void confirmResolveDuplicates()}
+                className="min-h-[44px] rounded-lg bg-red-600 px-4 font-medium text-white hover:bg-red-500 disabled:opacity-50"
+              >
+                {dupsBusy ? "Moving..." : "Move to Trash"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Folder Trash sheet */}
+      {trashFolderModal && (() => {
+        const needsTyped = requiresTypedFolderConfirm(trashFolderModal.total_count);
+        const typedValid = !needsTyped || trashFolderTypedName.trim() === trashFolderModal.name;
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirm move folder to Trash"
+            className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/75 p-3"
+          >
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (typedValid && !trashFolderBusy) void confirmTrashFolder();
+              }}
+              className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-4 space-y-3 text-xs shadow-2xl"
+            >
+              <div className="flex items-start gap-2.5">
+                <div className="p-2 rounded-lg bg-red-500/15 text-red-400 shrink-0">
+                  <Trash2 className="w-4 h-4" />
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <h2 className="text-sm font-semibold text-zinc-100">
+                    Move folder to Trash?
+                  </h2>
+                  <p className="text-zinc-400">
+                    All {trashFolderModal.total_count} {trashFolderModal.total_count === 1 ? "file" : "files"} (
+                    {formatBytes(trashFolderModal.total_size ?? 0)}) inside{" "}
+                    <code className="font-mono text-zinc-200 break-all">{trashFolderModal.path}</code> will move to{" "}
+                    <code className="font-mono text-zinc-300">{appState?.trash_dir ?? "_Stash_Trash"}</code> and remain recoverable.
+                  </p>
+                </div>
+              </div>
+
+              {needsTyped && (
+                <label className="block space-y-1 text-[11px] text-amber-200">
+                  <span>
+                    Large folder (&gt;100 files): type{" "}
+                    <code className="font-mono font-semibold text-white">{trashFolderModal.name}</code> to confirm
+                  </span>
+                  <input
+                    value={trashFolderTypedName}
+                    onChange={(e) => setTrashFolderTypedName(e.target.value)}
+                    placeholder={trashFolderModal.name}
+                    autoFocus
+                    className="w-full min-h-[44px] rounded-lg border border-red-500/40 bg-zinc-900 px-3 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-red-400"
+                  />
+                </label>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={trashFolderBusy}
+                  onClick={() => setTrashFolderModal(null)}
+                  className="min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-800 px-4 font-medium text-zinc-200 hover:bg-zinc-700"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!typedValid || trashFolderBusy}
+                  className="min-h-[44px] rounded-lg bg-red-600 px-4 font-medium text-white hover:bg-red-500 disabled:opacity-40"
+                >
+                  {trashFolderBusy ? "Moving..." : "Trash folder"}
+                </button>
+              </div>
+            </form>
           </div>
         );
       })()}

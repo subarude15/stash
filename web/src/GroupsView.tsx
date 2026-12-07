@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ArrowLeft, FolderKanban, Layers, Package, Plus, Trash2 } from "lucide-react";
-import { STATUSES, type GroupInfo, type GroupType } from "./api.ts";
+import { STATUSES, type FolderInfo, type GroupInfo, type GroupType } from "./api.ts";
+import { getProtectedFolderReasonClient } from "./uploadHelpers.ts";
 
 interface DirectoryProps {
   type: "project" | "pack";
@@ -129,13 +130,31 @@ export function GroupsDirectory({ type, groups, onOpenGroup, onCreateGroup }: Di
 
 interface BannerProps {
   group: GroupInfo;
+  writeEnabled?: boolean;
+  bannerFolder?: FolderInfo | null;
+  trashDir?: string;
+  onTrashFolder?: (folder: FolderInfo) => void;
   onBack: () => void;
   onUpdate: (id: string, patch: { status?: string; notes?: string }) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
 }
 
-export function GroupBanner({ group, onBack, onUpdate, onDelete }: BannerProps) {
+export function GroupBanner({
+  group,
+  writeEnabled = false,
+  bannerFolder = null,
+  trashDir = "_Stash_Trash",
+  onTrashFolder,
+  onBack,
+  onUpdate,
+  onDelete,
+}: BannerProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const folderProtectedReason = bannerFolder
+    ? bannerFolder.protected
+      ? bannerFolder.protected_reason || "Protected folder"
+      : getProtectedFolderReasonClient(bannerFolder.path, trashDir)
+    : null;
 
   return (
     <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/90 px-3.5 py-2.5">
@@ -156,7 +175,20 @@ export function GroupBanner({ group, onBack, onUpdate, onDelete }: BannerProps) 
         <span className="text-xs text-zinc-500 tabular-nums">({group.item_count})</span>
       </div>
 
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {writeEnabled && bannerFolder && onTrashFolder && (
+          <button
+            type="button"
+            disabled={Boolean(folderProtectedReason)}
+            onClick={() => !folderProtectedReason && onTrashFolder(bannerFolder)}
+            title={folderProtectedReason || `Move ${bannerFolder.path} to Trash`}
+            className="min-h-[36px] inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/15 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-500/25 disabled:opacity-40 disabled:border-zinc-700 disabled:bg-zinc-900 disabled:text-zinc-500"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Trash folder…</span>
+          </button>
+        )}
+
         {group.type === "project" && (
           <select
             aria-label="Project status"

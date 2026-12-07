@@ -1,3 +1,5 @@
+import { formatUploadError } from "./uploadHelpers.ts";
+
 export type ViewMode = "library" | "inbox" | "upload" | "projects" | "packs" | "ideas" | "favorites";
 export type GroupType = "collection" | "project" | "pack";
 
@@ -87,6 +89,7 @@ export interface Item {
   preview: "pending" | "ok" | "none" | "failed";
   preview_w: number | null;
   preview_h: number | null;
+  first_seen?: number;
   apps: string[];
   tags: string[];
   groups: ItemGroupRef[];
@@ -389,8 +392,11 @@ export interface FolderInfo {
   depth: number;
   item_count: number;
   total_count: number;
+  total_size?: number;
   recent_count: number;
   last_used: number;
+  protected?: boolean;
+  protected_reason?: string | null;
 }
 
 export interface UploadSuggestionResponse {
@@ -523,15 +529,10 @@ export function uploadSingleFile(
           reject(new Error("Invalid upload response"));
         }
       } else {
-        try {
-          const parsed = JSON.parse(xhr.responseText) as { detail?: string };
-          reject(new Error(parsed.detail || `HTTP ${xhr.status}`));
-        } catch {
-          reject(new Error(xhr.responseText || `HTTP ${xhr.status}`));
-        }
+        reject(new Error(formatUploadError(xhr.status, xhr.responseText, file.size)));
       }
     };
-    xhr.onerror = () => reject(new Error("Network error during upload"));
+    xhr.onerror = () => reject(new Error(formatUploadError(xhr.status, xhr.responseText, file.size)));
     xhr.send(fd);
   });
 }
@@ -629,4 +630,43 @@ export function fetchFileOps(limit = 50): Promise<{ ops: FileOp[] }> {
 
 export function undoFileOp(opId: string): Promise<{ status: string; op: FileOp; undo_op: FileOp; item: Item | null }> {
   return req(`/api/file-ops/${opId}/undo`, { method: "POST" });
+}
+
+export interface DuplicateGroup {
+  hash: string;
+  count: number;
+  copy_size: number;
+  reclaimable_bytes: number;
+  is_trivial: boolean;
+  suggested_keep_id: string;
+  items: Item[];
+}
+
+export interface DuplicatesResponse {
+  groups: DuplicateGroup[];
+  group_count: number;
+  total_reclaimable_bytes: number;
+  total_redundant_count: number;
+}
+
+export function fetchDuplicates(): Promise<DuplicatesResponse> {
+  return req("/api/duplicates");
+}
+
+export function resolveDuplicates(
+  groups: { keep_id: string; trash_ids: string[] }[]
+): Promise<{
+  batch_id: string;
+  batch_slug: string;
+  kept_items: Item[];
+  trashed: TrashItem[];
+  failed: BatchFailure[];
+  ops: FileOp[];
+  total_bytes: number;
+}> {
+  return req("/api/duplicates/resolve", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ groups }),
+  });
 }

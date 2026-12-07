@@ -114,3 +114,48 @@ export function saveUploadPrefs(prefs: UploadPrefs): void {
     // Storage full or restricted in private browsing; safely ignore.
   }
 }
+
+export const CF_REMOTE_WARN_BYTES = 95 * 1024 * 1024;
+
+export function isOversizedForRemote(sizeBytes: number): boolean {
+  return sizeBytes > CF_REMOTE_WARN_BYTES;
+}
+
+export function formatUploadError(status: number, responseText: string, fileSizeBytes: number): string {
+  if (status === 413 || (status === 0 && isOversizedForRemote(fileSizeBytes))) {
+    return "Too big for remote upload (Cloudflare caps requests at 100 MB). Try again at home on Wi-Fi via the LAN address.";
+  }
+  if (status === 0) {
+    return "Connection dropped during upload — if this is a large file over stash.punkandrally.com, try again on home Wi-Fi via the LAN address.";
+  }
+  try {
+    const parsed = JSON.parse(responseText) as { detail?: string };
+    if (parsed.detail) return parsed.detail;
+  } catch {
+    // Non-JSON error body
+  }
+  return responseText || `HTTP ${status}`;
+}
+
+export function getProtectedFolderReasonClient(folder: string, trashDir = "_Stash_Trash"): string | null {
+  const norm = folder.trim().replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+  if (!norm || norm === ".") return "Cannot trash the Design root folder";
+  const parts = norm.split("/").filter(Boolean);
+  if (parts.length === 0) return "Cannot trash the Design root folder";
+  const top = parts[0].toLowerCase();
+  if (top === trashDir.trim().toLowerCase()) return `Cannot trash '${trashDir}' itself`;
+  if (top === "_zip_backups" || top === "_software_installers") {
+    return `Cannot trash protected folder '${parts[0]}'`;
+  }
+  if (parts.length === 1 && (top === "00_active" || top === "01_assets")) {
+    return `Cannot trash protected top-level folder '${parts[0]}'`;
+  }
+  if (parts.length === 2 && (top === "00_active" || top === "01_assets")) {
+    return `Cannot trash protected type folder '${parts[0]}/${parts[1]}'`;
+  }
+  return null;
+}
+
+export function requiresTypedFolderConfirm(totalCount: number): boolean {
+  return totalCount > 100;
+}

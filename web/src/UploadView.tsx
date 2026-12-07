@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   FolderPlus,
   RefreshCw,
@@ -21,6 +22,7 @@ import {
 import { FolderPicker } from "./FolderPicker.tsx";
 import {
   applySuggestionToDraft,
+  isOversizedForRemote,
   loadUploadPrefs,
   mergeTagsNormalized,
   saveUploadPrefs,
@@ -39,11 +41,23 @@ interface Props {
   allTags: string[];
   allGroups: GroupInfo[];
   maxUploadMb: number;
+  trashDir?: string;
+  foldersRefreshKey?: number;
+  onTrashFolder?: (folder: FolderInfo) => void;
   onUploaded: () => Promise<void> | void;
   onOpenItem: (item: Item) => void;
 }
 
-export function UploadView({ allTags, allGroups, maxUploadMb, onUploaded, onOpenItem }: Props) {
+export function UploadView({
+  allTags,
+  allGroups,
+  maxUploadMb,
+  trashDir = "_Stash_Trash",
+  foldersRefreshKey = 0,
+  onTrashFolder,
+  onUploaded,
+  onOpenItem,
+}: Props) {
   const initialPrefs = loadUploadPrefs();
   const [folders, setFolders] = useState<FolderInfo[]>([]);
   const [folder, setFolder] = useState(initialPrefs.folder);
@@ -65,7 +79,7 @@ export function UploadView({ allTags, allGroups, maxUploadMb, onUploaded, onOpen
     void fetchFolders()
       .then((res) => setFolders(res.folders))
       .catch(() => {});
-  }, []);
+  }, [foldersRefreshKey]);
 
   async function refreshSuggestions(selectedFiles: File[]) {
     if (selectedFiles.length === 0) {
@@ -164,13 +178,16 @@ export function UploadView({ allTags, allGroups, maxUploadMb, onUploaded, onOpen
 
   const completedItems = tasks.filter((t) => t.status === "done" && t.item).map((t) => t.item!);
   const pendingCount = tasks.filter((t) => t.status === "queued" || t.status === "error").length;
+  const oversizedPending = tasks.filter(
+    (t) => (t.status === "queued" || t.status === "error") && isOversizedForRemote(t.file.size)
+  );
 
   return (
     <div className="mx-auto max-w-2xl space-y-5 pb-6">
       <div>
         <h1 className="text-base font-semibold text-zinc-100">Upload to Library</h1>
         <p className="text-xs text-zinc-400 mt-0.5">
-          Files write atomically without overwriting and index immediately with previews (cap {maxUploadMb} MB/file).
+          Files send one at a time, write atomically without overwriting, and index immediately (server cap {maxUploadMb} MB/file; remote tunnel cap 100 MB).
         </p>
       </div>
 
@@ -196,62 +213,93 @@ export function UploadView({ allTags, allGroups, maxUploadMb, onUploaded, onOpen
           <span>Choose photos or files</span>
         </button>
 
+        {oversizedPending.length > 0 && (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-2.5 text-left text-xs text-amber-100"
+          >
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <div className="font-medium text-amber-200">
+                {oversizedPending.length === 1
+                  ? "Selected file is over 95 MB"
+                  : `${oversizedPending.length} selected files are over 95 MB`}
+              </div>
+              <p className="text-[11px] text-amber-100/90">
+                Cloudflare Tunnel caps requests at 100 MB, so this will fail through{" "}
+                <code className="font-mono text-amber-300">stash.punkandrally.com</code>, but works on home Wi-Fi via
+                your NAS LAN address. You can still try uploading if you are on LAN.
+              </p>
+            </div>
+          </div>
+        )}
+
         {tasks.length > 0 && (
           <div className="space-y-2 text-left pt-1">
-            {tasks.map((t) => (
-              <div
-                key={t.id}
-                className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs space-y-1.5"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="truncate font-medium text-zinc-200">{t.file.name}</div>
-                    <div className="text-[11px] text-zinc-500">
-                      {formatBytes(t.file.size)}
-                      {t.status === "uploading" && ` • ${t.progress}%`}
-                      {t.status === "done" && " • Indexed"}
+            {tasks.map((t) => {
+              const over95 = isOversizedForRemote(t.file.size);
+              return (
+                <div
+                  key={t.id}
+                  className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-zinc-200">{t.file.name}</div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500">
+                        <span>
+                          {formatBytes(t.file.size)}
+                          {t.status === "uploading" && ` • ${t.progress}%`}
+                          {t.status === "done" && " • Indexed"}
+                        </span>
+                        {over95 && (
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                            &gt;95 MB (LAN only)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="shrink-0 flex items-center gap-1">
+                      {t.status === "error" && (
+                        <button
+                          type="button"
+                          onClick={() => void runTask(t).then((c) => c && onUploaded())}
+                          className="min-h-[36px] inline-flex items-center gap-1 rounded bg-amber-500/20 px-2.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/30"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          Retry
+                        </button>
+                      )}
+                      {t.status === "done" && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
+                      {t.status !== "uploading" && t.status !== "done" && (
+                        <button
+                          type="button"
+                          aria-label={`Remove ${t.file.name}`}
+                          onClick={() => setTasks((prev) => prev.filter((x) => x.id !== t.id))}
+                          className="min-w-[36px] min-h-[36px] flex items-center justify-center text-zinc-500 hover:text-zinc-200"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      )}
                     </div>
                   </div>
-                  <div className="shrink-0 flex items-center gap-1">
-                    {t.status === "error" && (
-                      <button
-                        type="button"
-                        onClick={() => void runTask(t).then((c) => c && onUploaded())}
-                        className="min-h-[36px] inline-flex items-center gap-1 rounded bg-amber-500/20 px-2.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/30"
-                      >
-                        <RefreshCw className="w-3 h-3" />
-                        Retry
-                      </button>
-                    )}
-                    {t.status === "done" && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
-                    {t.status !== "uploading" && t.status !== "done" && (
-                      <button
-                        type="button"
-                        aria-label={`Remove ${t.file.name}`}
-                        onClick={() => setTasks((prev) => prev.filter((x) => x.id !== t.id))}
-                        className="min-w-[36px] min-h-[36px] flex items-center justify-center text-zinc-500 hover:text-zinc-200"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    )}
-                  </div>
+                  {(t.status === "uploading" || t.status === "done") && (
+                    <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
+                      <div
+                        className={`h-full transition-all ${t.status === "done" ? "bg-emerald-500" : "bg-amber-500"}`}
+                        style={{ width: `${t.progress}%` }}
+                      />
+                    </div>
+                  )}
+                  {t.error && (
+                    <div className="flex items-start gap-1.5 text-[11px] text-red-400">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>{t.error}</span>
+                    </div>
+                  )}
                 </div>
-                {(t.status === "uploading" || t.status === "done") && (
-                  <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
-                    <div
-                      className={`h-full transition-all ${t.status === "done" ? "bg-emerald-500" : "bg-amber-500"}`}
-                      style={{ width: `${t.progress}%` }}
-                    />
-                  </div>
-                )}
-                {t.error && (
-                  <div className="flex items-center gap-1 text-[11px] text-red-400">
-                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                    <span>{t.error}</span>
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -301,6 +349,8 @@ export function UploadView({ allTags, allGroups, maxUploadMb, onUploaded, onOpen
             setUserTouchedFolder(true);
             setNewSubfolder(sub);
           }}
+          onTrashFolder={onTrashFolder}
+          trashDir={trashDir}
           idPrefix="upload-fp"
         />
       </div>

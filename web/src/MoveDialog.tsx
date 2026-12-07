@@ -9,11 +9,22 @@ interface Props {
   items: Item[];
   folders: FolderInfo[];
   initialFolder?: string;
+  trashDir?: string;
+  onTrashFolder?: (folder: FolderInfo) => void;
   onClose: () => void;
   onMoved: (movedItems: Item[]) => Promise<void> | void;
 }
 
-export function MoveDialog({ open, items, folders, initialFolder = "", onClose, onMoved }: Props) {
+export function MoveDialog({
+  open,
+  items,
+  folders,
+  initialFolder = "",
+  trashDir = "_Stash_Trash",
+  onTrashFolder,
+  onClose,
+  onMoved,
+}: Props) {
   const ref = useRef<HTMLDialogElement>(null);
   const [folder, setFolder] = useState(initialFolder);
   const [newSubfolder, setNewSubfolder] = useState("");
@@ -104,6 +115,15 @@ export function MoveDialog({ open, items, folders, initialFolder = "", onClose, 
           newSubfolder={newSubfolder}
           onChange={setFolder}
           onNewSubfolderChange={setNewSubfolder}
+          onTrashFolder={
+            onTrashFolder
+              ? (f) => {
+                  onClose();
+                  onTrashFolder(f);
+                }
+              : undefined
+          }
+          trashDir={trashDir}
           idPrefix="move-fp"
         />
 
