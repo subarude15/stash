@@ -134,16 +134,16 @@ export function FolderPicker({
 
       {onTrashFolder && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/90 bg-zinc-950/70 px-2.5 py-2 text-xs">
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 basis-40">
             {protectedReason ? (
-              <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
+              <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 break-words">
                 <Lock className="w-3.5 h-3.5 shrink-0 text-zinc-500" />
                 <span>{protectedReason}</span>
               </span>
             ) : (
-              <span className="text-[11px] text-zinc-400">
+              <div className="text-[11px] text-zinc-400 truncate" title={value}>
                 Folder: <code className="font-mono text-zinc-200">{value}</code>
-              </span>
+              </div>
             )}
           </div>
           <button
