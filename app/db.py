@@ -9,7 +9,7 @@ import time
 import uuid
 from typing import Any
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 ALLOWED_REVIEWS = {"unreviewed", "reviewed", "deferred"}
 ALLOWED_STATUSES = {"", "concept", "active", "finished", "abandoned"}
@@ -201,6 +201,26 @@ CREATE INDEX IF NOT EXISTS idx_dup_merges_batch ON duplicate_merges(batch_id, re
 CREATE INDEX IF NOT EXISTS idx_dup_merges_keep ON duplicate_merges(keep_item_id);
 """
 
+SCHEMA_V9_UPGRADE_SQL = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    batch_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('running', 'done', 'partial', 'failed')),
+    done INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    item_ids_json TEXT NOT NULL DEFAULT '[]',
+    result_json TEXT NOT NULL DEFAULT '{}',
+    started_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    finished_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_jobs_finished ON jobs(finished_at DESC);
+"""
+
 
 def connect(db_path: str | os.PathLike[str]) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
@@ -242,6 +262,8 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.executescript(SCHEMA_V7_UPGRADE_SQL)
     if ver < 8:
         conn.executescript(SCHEMA_V8_UPGRADE_SQL)
+    if ver < 9:
+        conn.executescript(SCHEMA_V9_UPGRADE_SQL)
     if ver < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
@@ -944,6 +966,8 @@ def record_file_op(
     item_id: str | None,
     batch_id: str = "",
     ts: float | None = None,
+    commit: bool = True,
+    hydrate: bool = True,
 ) -> dict[str, Any]:
     op_id = str(uuid.uuid4())
     now = ts if ts is not None else time.time()
@@ -951,8 +975,20 @@ def record_file_op(
         "INSERT INTO file_ops(id, op, src, dst, item_id, batch_id, ts, undone) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
         (op_id, op, src, dst, item_id, batch_id, now),
     )
-    conn.commit()
-    return get_file_op(conn, op_id)  # type: ignore[return-value]
+    if commit:
+        conn.commit()
+    if hydrate:
+        return get_file_op(conn, op_id)  # type: ignore[return-value]
+    return {
+        "id": op_id,
+        "op": op,
+        "src": src,
+        "dst": dst,
+        "item_id": item_id,
+        "batch_id": batch_id,
+        "ts": now,
+        "undone": False,
+    }
 
 
 def get_file_op(conn: sqlite3.Connection, op_id: str) -> dict[str, Any] | None:
@@ -999,18 +1035,13 @@ def list_file_ops(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, A
     return out
 
 
-def mark_file_op_undone(conn: sqlite3.Connection, op_id: str) -> None:
+def mark_file_op_undone(conn: sqlite3.Connection, op_id: str, *, commit: bool = True) -> None:
     conn.execute("UPDATE file_ops SET undone = 1 WHERE id = ?", (op_id,))
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
-def snapshot_item_metadata(conn: sqlite3.Connection, item_id: str) -> dict[str, Any] | None:
-    item = get_item(conn, item_id)
-    if not item:
-        return None
-    raw = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
-    if not raw:
-        return None
+def _snapshot_from_hydrated(item: dict[str, Any], raw_hash: str | None, first_seen: float) -> dict[str, Any]:
     return {
         "id": item["id"],
         "root_id": item["root_id"],
@@ -1018,7 +1049,7 @@ def snapshot_item_metadata(conn: sqlite3.Connection, item_id: str) -> dict[str, 
         "ext": item["ext"],
         "size": item["size"],
         "mtime_ns": item["mtime_ns"],
-        "hash": raw["hash"],
+        "hash": raw_hash,
         "kind": item["kind"],
         "title": item["title"],
         "notes": item["notes"],
@@ -1028,21 +1059,58 @@ def snapshot_item_metadata(conn: sqlite3.Connection, item_id: str) -> dict[str, 
         "preview": item["preview"],
         "preview_w": item["preview_w"],
         "preview_h": item["preview_h"],
-        "first_seen": raw["first_seen"],
+        "first_seen": first_seen,
         "apps": list(item["apps"]),
         "tags": list(item["tags"]),
         "groups": [{"id": g["id"], "role": g.get("role", "")} for g in item["groups"]],
     }
 
 
-def remove_item_from_catalog(conn: sqlite3.Connection, item_id: str) -> None:
+def snapshot_item_metadata(conn: sqlite3.Connection, item_id: str) -> dict[str, Any] | None:
+    res = batch_snapshot_item_metadata(conn, [item_id])
+    return res.get(item_id)
+
+
+def batch_snapshot_item_metadata(conn: sqlite3.Connection, item_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Hydrate metadata snapshots for a list of item IDs in bulk instead of N+1 queries."""
+    clean_ids = list(dict.fromkeys(x for x in item_ids if x))
+    if not clean_ids:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(clean_ids), 400):
+        chunk = clean_ids[start : start + 400]
+        ph = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"""
+            SELECT i.*, r.name AS root_name, r.display_path AS root_display_path, r.is_fixture AS is_fixture
+            FROM items i JOIN roots r ON r.id = i.root_id
+            WHERE i.id IN ({ph})
+            """,
+            chunk,
+        ).fetchall()
+        raw_by_id = {r["id"]: r for r in rows}
+        for hydrated in _hydrate_items(conn, rows):
+            raw = raw_by_id[hydrated["id"]]
+            out[hydrated["id"]] = _snapshot_from_hydrated(hydrated, raw["hash"], float(raw["first_seen"] or 0.0))
+    return out
+
+
+def remove_item_from_catalog(
+    conn: sqlite3.Connection,
+    item_id: str,
+    *,
+    prune_hints: bool = True,
+    commit: bool = True,
+) -> None:
     row = conn.execute("SELECT rowid FROM items WHERE id = ?", (item_id,)).fetchone()
     if not row:
         return
     conn.execute("DELETE FROM items_fts WHERE rowid = ?", (row["rowid"],))
     conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
-    _prune_reconcile_hints(conn, {item_id})
-    conn.commit()
+    if prune_hints:
+        _prune_reconcile_hints(conn, {item_id})
+    if commit:
+        conn.commit()
 
 
 def record_trash_item(
@@ -1059,6 +1127,8 @@ def record_trash_item(
     size: int,
     metadata: dict[str, Any],
     trashed_at: float | None = None,
+    commit: bool = True,
+    hydrate: bool = True,
 ) -> dict[str, Any]:
     tid = str(uuid.uuid4())
     ts = trashed_at if trashed_at is not None else time.time()
@@ -1072,8 +1142,28 @@ def record_trash_item(
         """,
         (tid, batch_id, op_id, item_id, root_id, orig_rel_path, trash_rel_path, title, ext, size, json.dumps(metadata), ts),
     )
-    conn.commit()
-    return get_trash_item(conn, tid)  # type: ignore[return-value]
+    if commit:
+        conn.commit()
+    if hydrate:
+        return get_trash_item(conn, tid)  # type: ignore[return-value]
+    return {
+        "id": tid,
+        "batch_id": batch_id,
+        "op_id": op_id,
+        "item_id": item_id,
+        "root_id": root_id,
+        "orig_rel_path": orig_rel_path,
+        "trash_rel_path": trash_rel_path,
+        "title": title,
+        "ext": ext,
+        "size": size,
+        "trashed_at": ts,
+        "state": "trashed",
+        "preview": metadata.get("preview", "none"),
+        "tags": metadata.get("tags", []),
+        "favorite": bool(metadata.get("favorite", False)),
+        "metadata": metadata,
+    }
 
 
 def _hydrate_trash_row(r: sqlite3.Row) -> dict[str, Any]:
@@ -1107,9 +1197,10 @@ def list_trash_items(
     return [_hydrate_trash_row(r) for r in rows]
 
 
-def mark_trash_state(conn: sqlite3.Connection, trash_id: str, new_state: str) -> None:
+def mark_trash_state(conn: sqlite3.Connection, trash_id: str, new_state: str, *, commit: bool = True) -> None:
     conn.execute("UPDATE trash_items SET state = ? WHERE id = ?", (new_state, trash_id))
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def restore_item_row(
@@ -1120,6 +1211,8 @@ def restore_item_row(
     restored_rel_path: str,
     size: int,
     mtime_ns: int,
+    commit: bool = True,
+    hydrate: bool = True,
 ) -> dict[str, Any]:
     now = time.time()
     wanted_id = str(metadata.get("id") or str(uuid.uuid4()))
@@ -1182,8 +1275,11 @@ def restore_item_row(
             )
 
     sync_fts(conn, item_id)
-    conn.commit()
-    return get_item(conn, item_id)  # type: ignore[return-value]
+    if commit:
+        conn.commit()
+    if hydrate:
+        return get_item(conn, item_id)  # type: ignore[return-value]
+    return {"id": item_id, "rel_path": restored_rel_path}
 
 
 def move_item_path(
@@ -1192,6 +1288,9 @@ def move_item_path(
     new_rel_path: str,
     new_ext: str,
     new_mtime_ns: int,
+    *,
+    commit: bool = True,
+    hydrate: bool = True,
 ) -> dict[str, Any] | None:
     cur = conn.execute(
         """
@@ -1204,8 +1303,11 @@ def move_item_path(
     if cur.rowcount == 0:
         return None
     sync_fts(conn, item_id)
-    conn.commit()
-    return get_item(conn, item_id)
+    if commit:
+        conn.commit()
+    if hydrate:
+        return get_item(conn, item_id)
+    return {"id": item_id, "rel_path": new_rel_path}
 
 
 def list_folders(conn: sqlite3.Connection, root_id: int | None = None) -> list[dict[str, Any]]:
@@ -1482,3 +1584,118 @@ def reverse_duplicate_merges_for_restore(
 
 
 
+
+def _hydrate_job_row(r: sqlite3.Row) -> dict[str, Any]:
+    d = dict(r)
+    try:
+        d["item_ids"] = json.loads(d.pop("item_ids_json") or "[]")
+    except (ValueError, TypeError):
+        d["item_ids"] = []
+    try:
+        d["result"] = json.loads(d.pop("result_json") or "{}")
+    except (ValueError, TypeError):
+        d["result"] = {}
+    return d
+
+
+def create_job(
+    conn: sqlite3.Connection,
+    *,
+    kind: str,
+    label: str,
+    batch_id: str = "",
+    total: int = 0,
+    item_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    job_id = str(uuid.uuid4())
+    now = time.time()
+    conn.execute(
+        """
+        INSERT INTO jobs(
+            id, kind, label, batch_id, status, done, total, error,
+            item_ids_json, result_json, started_at, updated_at, finished_at
+        )
+        VALUES (?, ?, ?, ?, 'running', 0, ?, '', ?, '{}', ?, ?, NULL)
+        """,
+        (job_id, kind, label, batch_id, int(total), json.dumps(item_ids or []), now, now),
+    )
+    conn.commit()
+    return get_job(conn, job_id)  # type: ignore[return-value]
+
+
+def update_job_progress(
+    conn: sqlite3.Connection,
+    job_id: str,
+    *,
+    done: int | None = None,
+    total: int | None = None,
+    status: str | None = None,
+    error: str | None = None,
+    result: dict[str, Any] | None = None,
+    finished: bool = False,
+    commit: bool = True,
+) -> None:
+    sets: list[str] = ["updated_at = ?"]
+    vals: list[Any] = [time.time()]
+    if done is not None:
+        sets.append("done = ?")
+        vals.append(int(done))
+    if total is not None:
+        sets.append("total = ?")
+        vals.append(int(total))
+    if status is not None:
+        sets.append("status = ?")
+        vals.append(status)
+    if error is not None:
+        sets.append("error = ?")
+        vals.append(error)
+    if result is not None:
+        sets.append("result_json = ?")
+        vals.append(json.dumps(result))
+    if finished:
+        sets.append("finished_at = ?")
+        vals.append(time.time())
+    conn.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE id = ?", [*vals, job_id])
+    if commit:
+        conn.commit()
+
+
+def get_job(conn: sqlite3.Connection, job_id: str) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    return _hydrate_job_row(row) if row else None
+
+
+def list_jobs(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 15,
+    finished_within_seconds: float = 300.0,
+) -> list[dict[str, Any]]:
+    cutoff = time.time() - finished_within_seconds
+    rows = conn.execute(
+        """
+        SELECT * FROM jobs
+        WHERE status = 'running' OR finished_at >= ?
+        ORDER BY updated_at DESC, rowid DESC
+        LIMIT ?
+        """,
+        (cutoff, limit),
+    ).fetchall()
+    return [_hydrate_job_row(r) for r in rows]
+
+
+def fail_stale_running_jobs(conn: sqlite3.Connection) -> int:
+    now = time.time()
+    cur = conn.execute(
+        """
+        UPDATE jobs
+        SET status = 'failed',
+            error = 'Interrupted by server restart',
+            updated_at = ?,
+            finished_at = ?
+        WHERE status = 'running'
+        """,
+        (now, now),
+    )
+    conn.commit()
+    return cur.rowcount

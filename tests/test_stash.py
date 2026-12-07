@@ -1018,14 +1018,14 @@ def test_writes_disabled_returns_403_and_v5_to_v6_migration(tmp_path: Path) -> N
 
     mig = db_mod.connect(v5_path)
     db_mod.init_db(mig)
-    assert mig.execute("PRAGMA user_version").fetchone()[0] == db_mod.SCHEMA_VERSION
+    assert mig.execute("PRAGMA user_version").fetchone()[0] == db_mod.SCHEMA_VERSION == 9
     tables = {r[0] for r in mig.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert {"file_ops", "trash_items"} <= tables
+    assert {"file_ops", "trash_items", "duplicate_merges", "jobs"} <= tables
     kept = mig.execute("SELECT id, favorite, rel_path FROM items WHERE id = 'keep-me'").fetchone()
     assert kept["favorite"] == 1 and kept["rel_path"] == "brush.png"
     mig.close()
 
-    # 2. Default / disabled write config must return 403 on all write/organize/trash/junk endpoints
+    # 2. Default / disabled write config must return 403 on all write/organize/trash/junk/jobs endpoints
     lib = tmp_path / "lib"
     lib.mkdir()
     (lib / "a.png").write_bytes(b"img")
@@ -1049,6 +1049,8 @@ def test_writes_disabled_returns_403_and_v5_to_v6_migration(tmp_path: Path) -> N
         assert client.get("/api/junk/candidates").status_code == 403
         assert client.post("/api/junk/dismiss", json={"key": "zero_bytes"}).status_code == 403
         assert client.post("/api/duplicates/resolve", json={"groups": [{"keep_id": "a", "trash_ids": ["b"]}]}).status_code == 403
+        assert client.get("/api/jobs").status_code == 403
+        assert client.get("/api/jobs/abc").status_code == 403
 
 
 def test_writer_safety_escape_no_overwrite_no_delete_and_excludes(tmp_path: Path) -> None:
@@ -1498,7 +1500,7 @@ def test_batch_partial_failures_junk_candidates_and_retention_purge(tmp_path: Pa
             json={"item_ids": [art_id, "missing-id"], "folder": "PackB"},
         ).json()
         assert [i["id"] for i in mv_res["items"]] == [art_id]
-        assert mv_res["failed"] == [{"id": "missing-id", "error": "Item not found"}]
+        assert mv_res["failed"] == [{"id": "missing-id", "path": "missing-id", "error": "Item not found"}]
 
         # Junk candidates detect seeded patterns, zero-byte, recurring readme.txt, and 3-folder repeat
         jk = client.get("/api/junk/candidates").json()
@@ -1520,7 +1522,7 @@ def test_batch_partial_failures_junk_candidates_and_retention_purge(tmp_path: Pa
         # Trash partial failure + retention purge respecting trash_retention_days = 7
         tr_res = client.post("/api/trash", json={"item_ids": [tg1_id, "missing-id"]}).json()
         assert len(tr_res["trashed"]) == 1
-        assert tr_res["failed"] == [{"id": "missing-id", "error": "Item not found"}]
+        assert tr_res["failed"] == [{"id": "missing-id", "path": "missing-id", "error": "Item not found"}]
         tg1_trash_id = tr_res["trashed"][0]["id"]
 
         # Recent trashed item (< 7 days) is NOT purged; item aged > 7 days IS purged
@@ -1732,3 +1734,138 @@ def test_folder_trash_protected_refusals_and_restore(tmp_path: Path) -> None:
         assert len(rest.json()["restored"]) == 2
         assert (lib / "01_Assets" / "Brushes" / "ThrowawayPack" / "pack_a.txt").read_bytes() == b"a"
         assert (lib / "01_Assets" / "Brushes" / "ThrowawayPack" / "Nested" / "pack_b.txt").read_bytes() == b"b"
+
+
+def test_v8_to_v9_migration_and_async_jobs_lifecycle(tmp_path: Path) -> None:
+    import sqlite3
+    import time
+    from app import db as db_mod
+
+    # 1. Migrate a SCHEMA_VERSION 8 DB -> 9 and verify jobs table + preserved rows
+    v8_path = tmp_path / "v8_stash.db"
+    c8 = sqlite3.connect(str(v8_path))
+    c8.row_factory = sqlite3.Row
+    c8.executescript(
+        db_mod.SCHEMA_SQL
+        + db_mod.SCHEMA_V2_SQL
+        + db_mod.SCHEMA_V4_SQL
+        + db_mod.SCHEMA_V5_SQL
+        + db_mod.SCHEMA_V6_SQL
+        + db_mod.SCHEMA_V7_UPGRADE_SQL
+        + db_mod.SCHEMA_V8_UPGRADE_SQL
+    )
+    c8.execute("INSERT INTO roots(id, name, path, display_path) VALUES (1, 'Lib', '/library', 'Lib')")
+    c8.execute(
+        "INSERT INTO items(id, root_id, rel_path, ext, size, mtime_ns, kind, title, first_seen, last_seen) "
+        "VALUES ('keep-v8', 1, 'keep.png', 'png', 100, 1000, 'image', 'Keep', 10.0, 10.0)"
+    )
+    c8.execute("PRAGMA user_version = 8")
+    c8.commit()
+    c8.close()
+
+    mig = db_mod.connect(v8_path)
+    db_mod.init_db(mig)
+    assert mig.execute("PRAGMA user_version").fetchone()[0] == db_mod.SCHEMA_VERSION == 9
+    assert "jobs" in {r[0] for r in mig.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert mig.execute("SELECT id FROM items WHERE id = 'keep-v8'").fetchone()["id"] == "keep-v8"
+    # Stale 'running' job inserted directly is marked 'failed' by startup cleanup helper
+    mig.execute(
+        "INSERT INTO jobs(id, kind, label, batch_id, status, done, total, error, item_ids_json, result_json, started_at, updated_at) "
+        "VALUES ('stale-1', 'trash', 'Old', 'b1', 'running', 2, 10, '', '[]', '{}', 1.0, 1.0)"
+    )
+    mig.commit()
+    marked = db_mod.fail_stale_running_jobs(mig)
+    assert marked == 1
+    stale_row = db_mod.get_job(mig, "stale-1")
+    assert stale_row is not None and stale_row["status"] == "failed" and "restart" in stale_row["error"]
+    mig.close()
+
+    # 2. Live app with 50 bulk files + duplicate pair
+    lib = tmp_path / "lib"
+    (lib / "Bulk").mkdir(parents=True)
+    (lib / "01_Assets").mkdir(parents=True)
+    (lib / "Downloads").mkdir(parents=True)
+    for idx in range(50):
+        (lib / "Bulk" / f"item_{idx:02d}.txt").write_bytes(f"bulk-{idx:02d}".encode("utf-8"))
+    (lib / "01_Assets" / "dup_asset.bin").write_bytes(b"same-hash-payload-123456")
+    (lib / "Downloads" / "dup_dl.bin").write_bytes(b"same-hash-payload-123456")
+
+    def _poll_job(client: TestClient, job_id: str) -> dict:
+        for _ in range(80):
+            r = client.get(f"/api/jobs/{job_id}")
+            assert r.status_code == 200
+            data = r.json()
+            if data["status"] != "running":
+                return data
+            time.sleep(0.05)
+        raise AssertionError(f"Job {job_id} did not finish in time")
+
+    cfg = _write_cfg_with_write(tmp_path, lib, enabled=True)
+    app = create_app(cfg, scan_on_startup=False)
+    with TestClient(app) as client:
+        app.state.run_scan_sync()
+        items_by_rel = {i["rel_path"]: i for i in client.get("/api/items?limit=100").json()["items"]}
+        bulk_ids = [items_by_rel[f"Bulk/item_{idx:02d}.txt"]["id"] for idx in range(50)]
+
+        # Bulk 50-item trash via async_job=True -> 202 + job polling + Undo restore
+        start = client.post("/api/trash", json={"item_ids": bulk_ids, "async_job": True})
+        assert start.status_code == 202
+        start_data = start.json()
+        job_id = start_data["job_id"]
+        done_job = _poll_job(client, job_id)
+        assert done_job["status"] == "done"
+        assert done_job["done"] == 50 and done_job["total"] == 50
+        assert done_job["result"]["count"] == 50
+        batch_id = done_job["result"]["batch_id"]
+        assert batch_id == done_job["batch_id"]
+
+        listed = client.get("/api/jobs").json()["jobs"]
+        assert any(j["id"] == job_id for j in listed)
+        assert client.get("/api/trash").json()["total_count"] == 50
+
+        # Undo via async restore brings all 50 items back
+        rest_start = client.post("/api/trash/restore", json={"batch_id": batch_id, "async_job": True})
+        assert rest_start.status_code == 202
+        rest_job = _poll_job(client, rest_start.json()["job_id"])
+        assert rest_job["status"] == "done"
+        assert rest_job["result"]["count"] == 50
+        assert client.get("/api/trash").json()["total_count"] == 0
+        assert all((lib / "Bulk" / f"item_{idx:02d}.txt").exists() for idx in range(50))
+
+        # Partial failure job: 1 real item + 1 missing ID -> status == 'partial', failed[] includes id/path/error
+        partial_start = client.post(
+            "/api/trash",
+            json={"item_ids": [bulk_ids[0], "nonexistent-item-id"], "async_job": True},
+        )
+        assert partial_start.status_code == 202
+        partial_job = _poll_job(client, partial_start.json()["job_id"])
+        assert partial_job["status"] == "partial"
+        assert partial_job["result"]["count"] == 1
+        assert len(partial_job["result"]["failed"]) == 1
+        assert partial_job["result"]["failed"][0]["id"] == "nonexistent-item-id"
+        assert "not found" in partial_job["result"]["failed"][0]["error"].lower()
+
+        # Duplicates resolve via async_job=True -> status == 'done' and Undo reverses merged metadata
+        keep_id = items_by_rel["01_Assets/dup_asset.bin"]["id"]
+        dl_id = items_by_rel["Downloads/dup_dl.bin"]["id"]
+        assert client.put(f"/api/items/{dl_id}/favorite").status_code == 200
+        assert client.patch("/api/items", json={"ids": [dl_id], "add_tags": ["merged-tag"], "review": "reviewed"}).status_code == 200
+
+        dup_start = client.post(
+            "/api/duplicates/resolve",
+            json={"groups": [{"keep_id": keep_id, "trash_ids": [dl_id]}], "async_job": True},
+        )
+        assert dup_start.status_code == 202
+        dup_job = _poll_job(client, dup_start.json()["job_id"])
+        assert dup_job["status"] == "done"
+        assert dup_job["result"]["count"] == 1
+        kept_after = client.get(f"/api/items/{keep_id}").json()
+        assert kept_after["favorite"] is True and "merged-tag" in kept_after["tags"]
+
+        # Undo duplicate batch reverses metadata merge and restores duplicate copy
+        undo_dup = client.post("/api/trash/restore", json={"batch_id": dup_job["batch_id"]})
+        assert undo_dup.status_code == 200
+        kept_reverted = client.get(f"/api/items/{keep_id}").json()
+        assert kept_reverted["favorite"] is False and "merged-tag" not in kept_reverted["tags"]
+        assert (lib / "Downloads" / "dup_dl.bin").exists()
+

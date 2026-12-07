@@ -21,7 +21,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.background import BackgroundTask
@@ -273,6 +273,7 @@ class MoveItemsRequest(BaseModel):
     item_ids: list[str] = Field(min_length=1, max_length=500)
     folder: str = ""
     new_subfolder: str = ""
+    async_job: bool = False
 
 
 class OrganizeSkipRequest(BaseModel):
@@ -283,12 +284,14 @@ class OrganizeSkipRequest(BaseModel):
 class TrashRequest(BaseModel):
     item_ids: list[str] | None = Field(default=None, max_length=2000)
     folder: str | None = None
+    async_job: bool = False
 
 
 class TrashRestoreRequest(BaseModel):
     op_ids: list[str] | None = None
     trash_ids: list[str] | None = None
     batch_id: str | None = None
+    async_job: bool = False
 
 
 class TrashEmptyRequest(BaseModel):
@@ -296,6 +299,7 @@ class TrashEmptyRequest(BaseModel):
     trash_ids: list[str] | None = None
     batch_id: str | None = None
     all: bool = False
+    async_job: bool = False
 
 
 class JunkDismissRequest(BaseModel):
@@ -310,6 +314,7 @@ class DuplicateResolveGroup(BaseModel):
 
 class DuplicateResolveRequest(BaseModel):
     groups: list[DuplicateResolveGroup] = Field(min_length=1, max_length=1000)
+    async_job: bool = False
 
 
 def _resolve_item_file(conn: Any, item_id: str) -> tuple[Path, str]:
@@ -583,6 +588,8 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        with db_lock:
+            db.fail_stale_running_jobs(conn)
         if scan_on_startup:
             with db_lock:
                 empty = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 0
@@ -1071,8 +1078,60 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
 
         return {"items": created_items, "ops": created_ops}
 
+    def _spawn_job(
+        *,
+        kind: str,
+        label: str,
+        batch_id: str,
+        total: int,
+        item_ids: list[str],
+        worker_fn: Any,
+    ) -> JSONResponse:
+        with db_lock:
+            job = db.create_job(
+                conn,
+                kind=kind,
+                label=label,
+                batch_id=batch_id,
+                total=total,
+                item_ids=item_ids,
+            )
+        job_id = job["id"]
+
+        def _runner() -> None:
+            try:
+                worker_fn(job_id)
+            except Exception as exc:
+                logging.exception("Background job %s (%s) failed", job_id, kind)
+                with db_lock:
+                    db.update_job_progress(
+                        conn,
+                        job_id,
+                        status="failed",
+                        error=str(exc)[:300] or "Unexpected error",
+                        finished=True,
+                    )
+
+        threading.Thread(target=_runner, daemon=True).start()
+        return JSONResponse(status_code=202, content={"job_id": job_id, "job": job})
+
+    @app.get("/api/jobs")
+    def list_jobs_route(limit: int = Query(15, ge=1, le=50)) -> dict[str, Any]:
+        _require_write()
+        with db_lock:
+            return {"jobs": db.list_jobs(conn, limit=limit)}
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job_route(job_id: str) -> dict[str, Any]:
+        _require_write()
+        with db_lock:
+            job = db.get_job(conn, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return job
+
     @app.post("/api/items/move")
-    def move_items_route(payload: MoveItemsRequest) -> dict[str, Any]:
+    def move_items_route(payload: MoveItemsRequest) -> Any:
         target_root_id = _require_write()
         try:
             writer.resolve_target_folder(payload.folder, payload.new_subfolder, excludes=cfg["exclude"])
@@ -1083,64 +1142,113 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
             existing = db._fetch_by_ids(conn, payload.item_ids)
         by_id = {it["id"]: it for it in existing}
 
-        moved_items: list[dict[str, Any]] = []
-        moved_ops: list[dict[str, Any]] = []
-        moved_ids: set[str] = set()
-        failed: list[dict[str, str]] = []
+        def _execute_move(job_id: str | None = None) -> dict[str, Any]:
+            moved_ids_order: list[str] = []
+            unchanged_items: list[dict[str, Any]] = []
+            moved_ops: list[dict[str, Any]] = []
+            moved_ids: set[str] = set()
+            failed: list[dict[str, str]] = []
+            done_cnt = 0
+            last_flush = time.monotonic()
 
-        for iid in payload.item_ids:
-            it = by_id.get(iid)
-            if not it:
-                failed.append({"id": iid, "error": "Item not found"})
-                continue
-            if it["root_id"] != target_root_id:
-                failed.append({"id": iid, "error": "Item belongs to a read-only root"})
-                continue
-            if it["availability"] != "present":
-                failed.append({"id": iid, "error": "Only present items can be moved"})
-                continue
-
-            old_rel = it["rel_path"]
-            try:
-                new_rel, mtime_ns, changed = writer.move_file(
-                    cfg["write"]["root"],
-                    old_rel,
-                    payload.folder,
-                    excludes=cfg["exclude"],
-                    new_subfolder=payload.new_subfolder,
-                    uid=cfg["write"]["puid"],
-                    gid=cfg["write"]["pgid"],
-                )
-            except writer.WriterError as exc:
-                failed.append({"id": iid, "error": str(exc)})
-                continue
-
-            with db_lock:
-                if changed:
-                    new_ext = Path(new_rel).suffix.lower().lstrip(".")
-                    updated = db.move_item_path(conn, iid, new_rel, new_ext, mtime_ns)
-                    op = db.record_file_op(conn, op="move", src=old_rel, dst=new_rel, item_id=iid)
-                    moved_ops.append(op)
-                    moved_ids.add(iid)
-                    if updated:
-                        moved_items.append(updated)
+            for idx, iid in enumerate(payload.item_ids):
+                it = by_id.get(iid)
+                if not it:
+                    failed.append({"id": iid, "path": iid, "error": "Item not found"})
+                elif it["root_id"] != target_root_id:
+                    failed.append({"id": iid, "path": it["rel_path"], "error": "Item belongs to a read-only root"})
+                elif it["availability"] != "present":
+                    failed.append({"id": iid, "path": it["rel_path"], "error": "Only present items can be moved"})
                 else:
-                    moved_items.append(it)
+                    old_rel = it["rel_path"]
+                    try:
+                        new_rel, mtime_ns, changed = writer.move_file(
+                            cfg["write"]["root"],
+                            old_rel,
+                            payload.folder,
+                            excludes=cfg["exclude"],
+                            new_subfolder=payload.new_subfolder,
+                            uid=cfg["write"]["puid"],
+                            gid=cfg["write"]["pgid"],
+                        )
+                        if changed:
+                            new_ext = Path(new_rel).suffix.lower().lstrip(".")
+                            with db_lock:
+                                db.move_item_path(conn, iid, new_rel, new_ext, mtime_ns, commit=False, hydrate=False)
+                                op = db.record_file_op(
+                                    conn, op="move", src=old_rel, dst=new_rel, item_id=iid, commit=False, hydrate=False
+                                )
+                            moved_ops.append(op)
+                            moved_ids.add(iid)
+                            moved_ids_order.append(iid)
+                        else:
+                            unchanged_items.append(it)
+                    except writer.WriterError as exc:
+                        failed.append({"id": iid, "path": old_rel, "error": str(exc)})
 
-        if not moved_items and failed:
-            if any("read-only" in f["error"] or "escapes" in f["error"] for f in failed):
-                raise HTTPException(status_code=403, detail=failed[0]["error"])
-            if len(failed) == len(payload.item_ids) and all("not found" in f["error"].lower() for f in failed):
-                raise HTTPException(status_code=404, detail=failed[0]["error"])
+                done_cnt = idx + 1
+                if job_id and (done_cnt % 10 == 0 or (time.monotonic() - last_flush) >= 0.2):
+                    with db_lock:
+                        db.update_job_progress(conn, job_id, done=done_cnt, commit=False)
+                        conn.commit()
+                    last_flush = time.monotonic()
 
-        if moved_ids:
             with db_lock:
-                skipped = [x for x in (db.get_meta(conn, "organize_skipped") or []) if x not in moved_ids]
-                db.set_meta(conn, "organize_skipped", skipped)
+                if moved_ids:
+                    skipped = [x for x in (db.get_meta(conn, "organize_skipped") or []) if x not in moved_ids]
+                    db.set_meta(conn, "organize_skipped", skipped)
+                conn.commit()
+                hydrated_moved = db._fetch_by_ids(conn, moved_ids_order) if moved_ids_order else []
 
-        return {"items": moved_items, "ops": moved_ops, "failed": failed}
+            moved_items = [*hydrated_moved, *unchanged_items]
+            res = {"items": moved_items, "ops": moved_ops, "failed": failed}
+            if job_id:
+                ok_cnt = len(moved_items)
+                status = "partial" if ok_cnt > 0 and failed else ("failed" if ok_cnt == 0 and failed else "done")
+                err = f"{len(failed)} failed" if failed else ""
+                with db_lock:
+                    db.update_job_progress(
+                        conn,
+                        job_id,
+                        done=done_cnt,
+                        status=status,
+                        error=err,
+                        result={"count": ok_cnt, "failed": failed, "moved_ids": [i["id"] for i in moved_items]},
+                        finished=True,
+                    )
+            return res
 
-    def _restore_one_trash_row(tr: dict[str, Any], restore_batch_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        if payload.async_job:
+            valid_pre = [by_id[iid] for iid in payload.item_ids if iid in by_id]
+            if not valid_pre:
+                raise HTTPException(status_code=404, detail="Item not found")
+            if all(it["root_id"] != target_root_id for it in valid_pre):
+                raise HTTPException(status_code=403, detail="Item belongs to a read-only root")
+            n = len(payload.item_ids)
+            return _spawn_job(
+                kind="move",
+                label=f"Moving {n} {'item' if n == 1 else 'items'}…",
+                batch_id="",
+                total=n,
+                item_ids=list(payload.item_ids),
+                worker_fn=_execute_move,
+            )
+
+        res = _execute_move(None)
+        if not res["items"] and res["failed"]:
+            if any("read-only" in f["error"] or "escapes" in f["error"] for f in res["failed"]):
+                raise HTTPException(status_code=403, detail=res["failed"][0]["error"])
+            if len(res["failed"]) == len(payload.item_ids) and all("not found" in f["error"].lower() for f in res["failed"]):
+                raise HTTPException(status_code=404, detail=res["failed"][0]["error"])
+        return res
+
+    def _restore_one_trash_row(
+        tr: dict[str, Any],
+        restore_batch_id: str,
+        *,
+        commit: bool = True,
+        hydrate: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         restored_rel, size, mtime_ns = writer.restore_trashed_file(
             cfg["write"]["root"],
             tr["trash_rel_path"],
@@ -1158,10 +1266,12 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 restored_rel_path=restored_rel,
                 size=size,
                 mtime_ns=mtime_ns,
+                commit=False,
+                hydrate=False,
             )
-            db.mark_trash_state(conn, tr["id"], "restored")
+            db.mark_trash_state(conn, tr["id"], "restored", commit=False)
             if tr.get("op_id"):
-                db.mark_file_op_undone(conn, tr["op_id"])
+                db.mark_file_op_undone(conn, tr["op_id"], commit=False)
             rop = db.record_file_op(
                 conn,
                 op="restore",
@@ -1169,11 +1279,18 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 dst=restored_rel,
                 item_id=item["id"],
                 batch_id=restore_batch_id,
+                commit=False,
+                hydrate=False,
             )
+            if commit:
+                conn.commit()
+            if hydrate:
+                item = db.get_item(conn, item["id"]) or item
+                rop = db.get_file_op(conn, rop["id"]) or rop
         return item, rop
 
     @app.post("/api/trash")
-    def trash_items_route(payload: TrashRequest) -> dict[str, Any]:
+    def trash_items_route(payload: TrashRequest) -> Any:
         target_root_id = _require_write()
         ids = list(dict.fromkeys(payload.item_ids or []))
         folder_rel = (payload.folder or "").strip()
@@ -1199,155 +1316,232 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 raise HTTPException(status_code=400, detail="Folder contains no files to move to Trash")
 
         with db_lock:
-            snaps: dict[str, dict[str, Any]] = {}
-            for iid in ids:
-                snap = db.snapshot_item_metadata(conn, iid)
-                if snap:
-                    snaps[iid] = snap
+            snaps = db.batch_snapshot_item_metadata(conn, ids)
             folder_items_by_rel: dict[str, str] = {}
             if folder_files:
-                for fr in conn.execute(
+                fr_rows = conn.execute(
                     "SELECT id, rel_path FROM items WHERE root_id = ? AND (rel_path = ? OR rel_path LIKE ?)",
                     (target_root_id, folder_rel.strip("/"), f"{folder_rel.strip('/')}/%"),
-                ).fetchall():
+                ).fetchall()
+                missing_snap_ids: list[str] = []
+                for fr in fr_rows:
                     folder_items_by_rel[fr["rel_path"]] = fr["id"]
                     if fr["id"] not in snaps:
-                        snap = db.snapshot_item_metadata(conn, fr["id"])
-                        if snap:
-                            snaps[fr["id"]] = snap
+                        missing_snap_ids.append(fr["id"])
+                if missing_snap_ids:
+                    snaps.update(db.batch_snapshot_item_metadata(conn, missing_snap_ids))
 
-        trashed_rows: list[dict[str, Any]] = []
-        ops: list[dict[str, Any]] = []
-        failed: list[dict[str, str]] = []
-        total_bytes = 0
+        # Deduplicate targets before launching work so job `total` matches actual operations cleanly.
         seen_rels: set[str] = set()
-
+        folder_targets: list[str] = []
         for iid in ids:
             snap = snaps.get(iid)
-            if not snap:
-                failed.append({"id": iid, "error": "Item not found"})
-                continue
-            if snap["root_id"] != target_root_id:
-                failed.append({"id": iid, "error": "Item belongs to a read-only root"})
-                continue
-            seen_rels.add(snap["rel_path"])
-            try:
-                trash_rel, size, _mtime_ns = writer.trash_file(
-                    cfg["write"]["root"],
-                    snap["rel_path"],
-                    batch_slug,
-                    trash_dir=trash_dir,
-                    excludes=cfg["exclude"],
-                    uid=cfg["write"]["puid"],
-                    gid=cfg["write"]["pgid"],
-                )
-            except writer.WriterError as exc:
-                failed.append({"id": iid, "error": str(exc)})
-                continue
-
-            with db_lock:
-                op = db.record_file_op(
-                    conn,
-                    op="trash",
-                    src=snap["rel_path"],
-                    dst=trash_rel,
-                    item_id=iid,
-                    batch_id=batch_id,
-                )
-                tr = db.record_trash_item(
-                    conn,
-                    batch_id=batch_id,
-                    op_id=op["id"],
-                    item_id=iid,
-                    root_id=snap["root_id"],
-                    orig_rel_path=snap["rel_path"],
-                    trash_rel_path=trash_rel,
-                    title=snap["title"],
-                    ext=snap["ext"],
-                    size=size,
-                    metadata=snap,
-                )
-                db.remove_item_from_catalog(conn, iid)
-            trashed_rows.append(tr)
-            ops.append(op)
-            total_bytes += size
-
+            if snap:
+                seen_rels.add(snap["rel_path"])
         for rel in folder_files:
-            if rel in seen_rels:
-                continue
-            seen_rels.add(rel)
-            iid = folder_items_by_rel.get(rel) or str(uuid.uuid4())
-            snap = snaps.get(iid) or {
-                "id": iid,
-                "root_id": target_root_id,
-                "rel_path": rel,
-                "ext": os.path.splitext(rel)[1].lower().lstrip("."),
-                "size": 0,
-                "mtime_ns": 0,
-                "hash": None,
-                "kind": "other",
-                "title": os.path.splitext(os.path.basename(rel))[0] or os.path.basename(rel),
-                "notes": "",
-                "status": "",
-                "favorite": False,
-                "review": "unreviewed",
-                "preview": "none",
-                "preview_w": None,
-                "preview_h": None,
-                "first_seen": time.time(),
-                "apps": [],
-                "tags": [],
-                "groups": [],
-            }
-            try:
-                trash_rel, size, _mtime_ns = writer.trash_file(
-                    cfg["write"]["root"],
-                    rel,
-                    batch_slug,
-                    trash_dir=trash_dir,
-                    excludes=cfg["exclude"],
-                    uid=cfg["write"]["puid"],
-                    gid=cfg["write"]["pgid"],
-                )
-            except writer.WriterError as exc:
-                failed.append({"id": rel, "error": str(exc)})
-                continue
-            with db_lock:
-                op = db.record_file_op(
-                    conn,
-                    op="trash",
-                    src=rel,
-                    dst=trash_rel,
-                    item_id=iid,
-                    batch_id=batch_id,
-                )
-                tr = db.record_trash_item(
-                    conn,
-                    batch_id=batch_id,
-                    op_id=op["id"],
-                    item_id=iid,
-                    root_id=target_root_id,
-                    orig_rel_path=rel,
-                    trash_rel_path=trash_rel,
-                    title=snap["title"],
-                    ext=snap["ext"],
-                    size=size,
-                    metadata=snap,
-                )
-                if folder_items_by_rel.get(rel):
-                    db.remove_item_from_catalog(conn, iid)
-            trashed_rows.append(tr)
-            ops.append(op)
-            total_bytes += size
+            if rel not in seen_rels:
+                seen_rels.add(rel)
+                folder_targets.append(rel)
 
-        return {
-            "batch_id": batch_id,
-            "batch_slug": batch_slug,
-            "trashed": trashed_rows,
-            "failed": failed,
-            "ops": ops,
-            "total_bytes": total_bytes,
-        }
+        total_targets = len(ids) + len(folder_targets)
+        affected_ids = list(dict.fromkeys([*ids, *(folder_items_by_rel[r] for r in folder_targets if r in folder_items_by_rel)]))
+
+        def _execute_trash(job_id: str | None = None) -> dict[str, Any]:
+            trashed_rows: list[dict[str, Any]] = []
+            ops: list[dict[str, Any]] = []
+            failed: list[dict[str, str]] = []
+            removed_catalog_ids: set[str] = set()
+            total_bytes = 0
+            done_cnt = 0
+            last_flush = time.monotonic()
+
+            for iid in ids:
+                snap = snaps.get(iid)
+                if not snap:
+                    failed.append({"id": iid, "path": iid, "error": "Item not found"})
+                elif snap["root_id"] != target_root_id:
+                    failed.append({"id": iid, "path": snap["rel_path"], "error": "Item belongs to a read-only root"})
+                else:
+                    try:
+                        trash_rel, size, _mtime_ns = writer.trash_file(
+                            cfg["write"]["root"],
+                            snap["rel_path"],
+                            batch_slug,
+                            trash_dir=trash_dir,
+                            excludes=cfg["exclude"],
+                            uid=cfg["write"]["puid"],
+                            gid=cfg["write"]["pgid"],
+                        )
+                        with db_lock:
+                            op = db.record_file_op(
+                                conn,
+                                op="trash",
+                                src=snap["rel_path"],
+                                dst=trash_rel,
+                                item_id=iid,
+                                batch_id=batch_id,
+                                commit=False,
+                                hydrate=False,
+                            )
+                            tr = db.record_trash_item(
+                                conn,
+                                batch_id=batch_id,
+                                op_id=op["id"],
+                                item_id=iid,
+                                root_id=snap["root_id"],
+                                orig_rel_path=snap["rel_path"],
+                                trash_rel_path=trash_rel,
+                                title=snap["title"],
+                                ext=snap["ext"],
+                                size=size,
+                                metadata=snap,
+                                commit=False,
+                                hydrate=False,
+                            )
+                            db.remove_item_from_catalog(conn, iid, prune_hints=False, commit=False)
+                        removed_catalog_ids.add(iid)
+                        trashed_rows.append(tr)
+                        ops.append(op)
+                        total_bytes += size
+                    except writer.WriterError as exc:
+                        failed.append({"id": iid, "path": snap["rel_path"], "error": str(exc)})
+
+                done_cnt += 1
+                if done_cnt % 10 == 0 or (time.monotonic() - last_flush) >= 0.2:
+                    with db_lock:
+                        if job_id:
+                            db.update_job_progress(conn, job_id, done=done_cnt, commit=False)
+                        conn.commit()
+                    last_flush = time.monotonic()
+
+            for rel in folder_targets:
+                iid = folder_items_by_rel.get(rel) or str(uuid.uuid4())
+                snap = snaps.get(iid) or {
+                    "id": iid,
+                    "root_id": target_root_id,
+                    "rel_path": rel,
+                    "ext": os.path.splitext(rel)[1].lower().lstrip("."),
+                    "size": 0,
+                    "mtime_ns": 0,
+                    "hash": None,
+                    "kind": "other",
+                    "title": os.path.splitext(os.path.basename(rel))[0] or os.path.basename(rel),
+                    "notes": "",
+                    "status": "",
+                    "favorite": False,
+                    "review": "unreviewed",
+                    "preview": "none",
+                    "preview_w": None,
+                    "preview_h": None,
+                    "first_seen": time.time(),
+                    "apps": [],
+                    "tags": [],
+                    "groups": [],
+                }
+                try:
+                    trash_rel, size, _mtime_ns = writer.trash_file(
+                        cfg["write"]["root"],
+                        rel,
+                        batch_slug,
+                        trash_dir=trash_dir,
+                        excludes=cfg["exclude"],
+                        uid=cfg["write"]["puid"],
+                        gid=cfg["write"]["pgid"],
+                    )
+                    with db_lock:
+                        op = db.record_file_op(
+                            conn,
+                            op="trash",
+                            src=rel,
+                            dst=trash_rel,
+                            item_id=iid,
+                            batch_id=batch_id,
+                            commit=False,
+                            hydrate=False,
+                        )
+                        tr = db.record_trash_item(
+                            conn,
+                            batch_id=batch_id,
+                            op_id=op["id"],
+                            item_id=iid,
+                            root_id=target_root_id,
+                            orig_rel_path=rel,
+                            trash_rel_path=trash_rel,
+                            title=snap["title"],
+                            ext=snap["ext"],
+                            size=size,
+                            metadata=snap,
+                            commit=False,
+                            hydrate=False,
+                        )
+                        if folder_items_by_rel.get(rel):
+                            db.remove_item_from_catalog(conn, iid, prune_hints=False, commit=False)
+                            removed_catalog_ids.add(iid)
+                    trashed_rows.append(tr)
+                    ops.append(op)
+                    total_bytes += size
+                except writer.WriterError as exc:
+                    failed.append({"id": rel, "path": rel, "error": str(exc)})
+
+                done_cnt += 1
+                if done_cnt % 10 == 0 or (time.monotonic() - last_flush) >= 0.2:
+                    with db_lock:
+                        if job_id:
+                            db.update_job_progress(conn, job_id, done=done_cnt, commit=False)
+                        conn.commit()
+                    last_flush = time.monotonic()
+
+            with db_lock:
+                if removed_catalog_ids:
+                    db._prune_reconcile_hints(conn, removed_catalog_ids)
+                conn.commit()
+
+            res = {
+                "batch_id": batch_id,
+                "batch_slug": batch_slug,
+                "trashed": trashed_rows,
+                "failed": failed,
+                "ops": ops,
+                "total_bytes": total_bytes,
+            }
+            if job_id:
+                ok_cnt = len(trashed_rows)
+                status = "partial" if ok_cnt > 0 and failed else ("failed" if ok_cnt == 0 and failed else "done")
+                err = f"{len(failed)} failed" if failed else ""
+                with db_lock:
+                    db.update_job_progress(
+                        conn,
+                        job_id,
+                        done=done_cnt,
+                        status=status,
+                        error=err,
+                        result={
+                            "batch_id": batch_id,
+                            "count": ok_cnt,
+                            "total_bytes": total_bytes,
+                            "failed": failed,
+                            "trashed_item_ids": [t["item_id"] for t in trashed_rows],
+                        },
+                        finished=True,
+                    )
+            return res
+
+        if payload.async_job:
+            lbl = (
+                f"Moving folder {folder_rel} to Trash…"
+                if folder_rel
+                else f"Moving {total_targets} {'item' if total_targets == 1 else 'items'} to Trash…"
+            )
+            return _spawn_job(
+                kind="trash_folder" if folder_rel else "trash",
+                label=lbl,
+                batch_id=batch_id,
+                total=total_targets,
+                item_ids=affected_ids,
+                worker_fn=_execute_trash,
+            )
+
+        return _execute_trash(None)
 
     @app.get("/api/trash")
     def get_trash_route() -> dict[str, Any]:
@@ -1380,12 +1574,12 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
         }
 
     @app.post("/api/trash/restore")
-    def restore_trash_route(payload: TrashRestoreRequest) -> dict[str, Any]:
+    def restore_trash_route(payload: TrashRestoreRequest) -> Any:
         _require_write()
         targets: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         with db_lock:
-            all_trashed = db.list_trash_items(conn, state="trashed", limit=1000)
+            all_trashed = db.list_trash_items(conn, state="trashed", limit=2000)
         by_id = {t["id"]: t for t in all_trashed}
         by_op = {t["op_id"]: t for t in all_trashed}
         for tid in payload.trash_ids or []:
@@ -1402,49 +1596,92 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                     targets.append(t)
                     seen_ids.add(t["id"])
 
-        restored_items: list[dict[str, Any]] = []
-        ops: list[dict[str, Any]] = []
-        failed: list[dict[str, str]] = []
-        restore_batch_id = str(uuid.uuid4())
-        restored_batches: set[str] = set()
-        restored_item_ids: set[str] = set()
-
-        for t in targets:
-            try:
-                item, rop = _restore_one_trash_row(t, restore_batch_id)
-                restored_items.append(item)
-                ops.append(rop)
-                restored_batches.add(t["batch_id"])
-                restored_item_ids.add(t["item_id"])
-            except writer.WriterError as exc:
-                failed.append({"id": t["id"], "error": str(exc)})
-
-        reverted_keep_items: list[dict[str, Any]] = []
-        if restored_batches:
-            with db_lock:
-                keep_ids = db.reverse_duplicate_merges_for_restore(conn, restored_batches, restored_item_ids)
-                if keep_ids:
-                    reverted_keep_items = db._fetch_by_ids(conn, keep_ids)
-
         requested = len(payload.trash_ids or []) + len(payload.op_ids or [])
         if payload.batch_id and not targets:
             raise HTTPException(status_code=404, detail="Trash batch not found or already restored")
-        if requested > 0 and not targets and not failed:
-            for tid in payload.trash_ids or []:
-                failed.append({"id": tid, "error": "Trash item not found"})
-            for oid in payload.op_ids or []:
-                failed.append({"id": oid, "error": "Trash op not found"})
 
-        return {
-            "restored": restored_items,
-            "items": restored_items,
-            "reverted_keep_items": reverted_keep_items,
-            "ops": ops,
-            "failed": failed,
-        }
+        restore_batch_id = str(uuid.uuid4())
+
+        def _execute_restore(job_id: str | None = None) -> dict[str, Any]:
+            restored_ids: list[str] = []
+            ops: list[dict[str, Any]] = []
+            failed: list[dict[str, str]] = []
+            restored_batches: set[str] = set()
+            restored_item_ids: set[str] = set()
+            done_cnt = 0
+            last_flush = time.monotonic()
+
+            for t in targets:
+                try:
+                    item, rop = _restore_one_trash_row(t, restore_batch_id, commit=False, hydrate=False)
+                    restored_ids.append(item["id"])
+                    ops.append(rop)
+                    restored_batches.add(t["batch_id"])
+                    restored_item_ids.add(t["item_id"])
+                except writer.WriterError as exc:
+                    failed.append({"id": t["id"], "path": t["orig_rel_path"], "error": str(exc)})
+
+                done_cnt += 1
+                if done_cnt % 10 == 0 or (time.monotonic() - last_flush) >= 0.2:
+                    with db_lock:
+                        if job_id:
+                            db.update_job_progress(conn, job_id, done=done_cnt, commit=False)
+                        conn.commit()
+                    last_flush = time.monotonic()
+
+            with db_lock:
+                conn.commit()
+                reverted_keep_items: list[dict[str, Any]] = []
+                if restored_batches:
+                    keep_ids = db.reverse_duplicate_merges_for_restore(conn, restored_batches, restored_item_ids)
+                    if keep_ids:
+                        reverted_keep_items = db._fetch_by_ids(conn, keep_ids)
+                restored_items = db._fetch_by_ids(conn, restored_ids) if restored_ids else []
+
+            if requested > 0 and not targets and not failed:
+                for tid in payload.trash_ids or []:
+                    failed.append({"id": tid, "path": tid, "error": "Trash item not found"})
+                for oid in payload.op_ids or []:
+                    failed.append({"id": oid, "path": oid, "error": "Trash op not found"})
+
+            res = {
+                "restored": restored_items,
+                "items": restored_items,
+                "reverted_keep_items": reverted_keep_items,
+                "ops": ops,
+                "failed": failed,
+            }
+            if job_id:
+                ok_cnt = len(restored_items)
+                status = "partial" if ok_cnt > 0 and failed else ("failed" if ok_cnt == 0 and failed else "done")
+                err = f"{len(failed)} failed" if failed else ""
+                with db_lock:
+                    db.update_job_progress(
+                        conn,
+                        job_id,
+                        done=done_cnt,
+                        status=status,
+                        error=err,
+                        result={"count": ok_cnt, "failed": failed},
+                        finished=True,
+                    )
+            return res
+
+        if payload.async_job:
+            n = len(targets)
+            return _spawn_job(
+                kind="restore",
+                label=f"Restoring {n} {'item' if n == 1 else 'items'}…",
+                batch_id=restore_batch_id,
+                total=n,
+                item_ids=[t["item_id"] for t in targets],
+                worker_fn=_execute_restore,
+            )
+
+        return _execute_restore(None)
 
     @app.post("/api/trash/empty")
-    def empty_trash_route(payload: TrashEmptyRequest) -> dict[str, Any]:
+    def empty_trash_route(payload: TrashEmptyRequest) -> Any:
         _require_write()
         if payload.confirm.strip() != "EMPTY":
             raise HTTPException(status_code=400, detail="Confirmation token 'EMPTY' is required to permanently delete files")
@@ -1461,35 +1698,79 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                 if t["id"] in tids or (payload.batch_id and t["batch_id"] == payload.batch_id):
                     targets.append(t)
 
-        purged: list[str] = []
-        ops: list[dict[str, Any]] = []
-        failed: list[dict[str, str]] = []
         purge_batch_id = str(uuid.uuid4())
 
-        for t in targets:
-            try:
-                writer.purge_trashed_file(
-                    cfg["write"]["root"],
-                    t["trash_rel_path"],
-                    trash_dir=cfg["write"]["trash_dir"],
-                )
-            except writer.WriterError as exc:
-                failed.append({"id": t["id"], "error": str(exc)})
-                continue
-            with db_lock:
-                db.mark_trash_state(conn, t["id"], "purged")
-                op = db.record_file_op(
-                    conn,
-                    op="purge",
-                    src=t["trash_rel_path"],
-                    dst="",
-                    item_id=t["item_id"],
-                    batch_id=purge_batch_id,
-                )
-            purged.append(t["id"])
-            ops.append(op)
+        def _execute_empty(job_id: str | None = None) -> dict[str, Any]:
+            purged: list[str] = []
+            ops: list[dict[str, Any]] = []
+            failed: list[dict[str, str]] = []
+            done_cnt = 0
+            last_flush = time.monotonic()
 
-        return {"purged": purged, "ops": ops, "failed": failed}
+            for t in targets:
+                try:
+                    writer.purge_trashed_file(
+                        cfg["write"]["root"],
+                        t["trash_rel_path"],
+                        trash_dir=cfg["write"]["trash_dir"],
+                    )
+                    with db_lock:
+                        db.mark_trash_state(conn, t["id"], "purged", commit=False)
+                        op = db.record_file_op(
+                            conn,
+                            op="purge",
+                            src=t["trash_rel_path"],
+                            dst="",
+                            item_id=t["item_id"],
+                            batch_id=purge_batch_id,
+                            commit=False,
+                            hydrate=False,
+                        )
+                    purged.append(t["id"])
+                    ops.append(op)
+                except writer.WriterError as exc:
+                    failed.append({"id": t["id"], "path": t["orig_rel_path"], "error": str(exc)})
+
+                done_cnt += 1
+                if done_cnt % 10 == 0 or (time.monotonic() - last_flush) >= 0.2:
+                    with db_lock:
+                        if job_id:
+                            db.update_job_progress(conn, job_id, done=done_cnt, commit=False)
+                        conn.commit()
+                    last_flush = time.monotonic()
+
+            with db_lock:
+                conn.commit()
+
+            res = {"purged": purged, "ops": ops, "failed": failed}
+            if job_id:
+                ok_cnt = len(purged)
+                status = "partial" if ok_cnt > 0 and failed else ("failed" if ok_cnt == 0 and failed else "done")
+                err = f"{len(failed)} failed" if failed else ""
+                with db_lock:
+                    db.update_job_progress(
+                        conn,
+                        job_id,
+                        done=done_cnt,
+                        status=status,
+                        error=err,
+                        result={"count": ok_cnt, "failed": failed},
+                        finished=True,
+                    )
+            return res
+
+        if payload.async_job:
+            n = len(targets)
+            return _spawn_job(
+                kind="empty_trash",
+                label=f"Permanently deleting {n} {'item' if n == 1 else 'items'}…",
+                batch_id=purge_batch_id,
+                total=n,
+                item_ids=[],
+                worker_fn=_execute_empty,
+            )
+
+        return _execute_empty(None)
 
     @app.get("/api/junk/candidates")
     def junk_candidates_route() -> dict[str, Any]:
@@ -1530,27 +1811,36 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
             )
 
     @app.post("/api/duplicates/resolve")
-    def resolve_duplicates_route(payload: DuplicateResolveRequest) -> dict[str, Any]:
+    def resolve_duplicates_route(payload: DuplicateResolveRequest) -> Any:
         target_root_id = _require_write()
         batch_id = str(uuid.uuid4())
         batch_slug = f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H%M%S')}-{batch_id[:8]}"
         trash_dir = cfg["write"]["trash_dir"]
 
-        # Pre-validate and snapshot all groups cleanly under db_lock
+        # Pre-validate and batch-snapshot all groups cleanly under db_lock
         plan: list[tuple[str, list[dict[str, Any]]]] = []
-        failed: list[dict[str, str]] = []
+        pre_failed: list[dict[str, str]] = []
         seen_trash_ids: set[str] = set()
+        all_trash_ids: list[str] = []
 
         with db_lock:
+            keep_ids_req = [grp.keep_id for grp in payload.groups]
+            keep_rows_by_id: dict[str, sqlite3.Row] = {}
+            if keep_ids_req:
+                ph = ",".join("?" * len(keep_ids_req))
+                for row in conn.execute(
+                    f"SELECT id, root_id, hash, availability FROM items WHERE id IN ({ph})",
+                    tuple(keep_ids_req),
+                ).fetchall():
+                    keep_rows_by_id[row["id"]] = row
+
+            per_group_tids: list[tuple[str, list[str], str]] = []
             for grp in payload.groups:
                 keep_id = grp.keep_id
                 clean_tids = [tid for tid in dict.fromkeys(grp.trash_ids) if tid != keep_id and tid not in seen_trash_ids]
                 if not clean_tids:
                     raise HTTPException(status_code=400, detail="At least one duplicate copy distinct from keep_id is required")
-                keep_row = conn.execute(
-                    "SELECT id, root_id, hash, availability FROM items WHERE id = ?",
-                    (keep_id,),
-                ).fetchone()
+                keep_row = keep_rows_by_id.get(keep_id)
                 if not keep_row:
                     raise HTTPException(status_code=404, detail=f"Kept item not found: {keep_id}")
                 if keep_row["availability"] != "present":
@@ -1559,100 +1849,166 @@ def create_app(config_path: str | Path | None = None, *, scan_on_startup: bool =
                     raise HTTPException(status_code=400, detail="Kept item has no SHA-256 hash")
                 if keep_row["root_id"] != target_root_id:
                     raise HTTPException(status_code=403, detail="Kept item belongs to a read-only root")
+                per_group_tids.append((keep_id, clean_tids, keep_row["hash"]))
+                for tid in clean_tids:
+                    seen_trash_ids.add(tid)
+                    all_trash_ids.append(tid)
 
+            snaps_by_id = db.batch_snapshot_item_metadata(conn, all_trash_ids)
+
+            for keep_id, clean_tids, keep_hash in per_group_tids:
                 snaps: list[dict[str, Any]] = []
                 for tid in clean_tids:
-                    snap = db.snapshot_item_metadata(conn, tid)
+                    snap = snaps_by_id.get(tid)
                     if not snap:
-                        failed.append({"id": tid, "error": "Item not found"})
+                        pre_failed.append({"id": tid, "path": tid, "error": "Item not found"})
                         continue
                     if snap["root_id"] != target_root_id:
-                        failed.append({"id": tid, "error": "Item belongs to a read-only root"})
+                        pre_failed.append({"id": tid, "path": snap.get("rel_path") or tid, "error": "Item belongs to a read-only root"})
                         continue
-                    if snap.get("hash") != keep_row["hash"]:
+                    if snap.get("hash") != keep_hash:
                         raise HTTPException(status_code=400, detail=f"Item {tid} does not share the same hash as {keep_id}")
-                    seen_trash_ids.add(tid)
                     snaps.append(snap)
                 if snaps:
                     plan.append((keep_id, snaps))
 
-        trashed_rows: list[dict[str, Any]] = []
-        ops: list[dict[str, Any]] = []
-        merges: list[dict[str, Any]] = []
-        kept_ids: list[str] = []
-        total_bytes = 0
+        all_planned_ids = [snap["id"] for _kid, snaps in plan for snap in snaps]
+        total_work = len(all_planned_ids)
 
-        for keep_id, snaps in plan:
-            group_trashed_snaps: list[dict[str, Any]] = []
-            for snap in snaps:
-                tid = snap["id"]
-                try:
-                    trash_rel, size, _mtime_ns = writer.trash_file(
-                        cfg["write"]["root"],
-                        snap["rel_path"],
-                        batch_slug,
-                        trash_dir=trash_dir,
-                        excludes=cfg["exclude"],
-                        uid=cfg["write"]["puid"],
-                        gid=cfg["write"]["pgid"],
-                    )
-                except writer.WriterError as exc:
-                    failed.append({"id": tid, "error": str(exc)})
-                    continue
+        def _execute_resolve(job_id: str | None = None) -> dict[str, Any]:
+            trashed_rows: list[dict[str, Any]] = []
+            trashed_item_ids_done: list[str] = []
+            ops: list[dict[str, Any]] = []
+            merges: list[dict[str, Any]] = []
+            kept_ids: list[str] = []
+            failed = list(pre_failed)
+            removed_ids: set[str] = set()
+            total_bytes = 0
+            done_cnt = 0
+            last_flush = time.monotonic()
 
+            for keep_id, snaps in plan:
+                group_trashed_snaps: list[dict[str, Any]] = []
+                for snap in snaps:
+                    tid = snap["id"]
+                    try:
+                        trash_rel, size, _mtime_ns = writer.trash_file(
+                            cfg["write"]["root"],
+                            snap["rel_path"],
+                            batch_slug,
+                            trash_dir=trash_dir,
+                            excludes=cfg["exclude"],
+                            uid=cfg["write"]["puid"],
+                            gid=cfg["write"]["pgid"],
+                        )
+                    except writer.WriterError as exc:
+                        failed.append({"id": tid, "path": snap.get("rel_path") or tid, "error": str(exc)})
+                        done_cnt += 1
+                        continue
+
+                    with db_lock:
+                        op = db.record_file_op(
+                            conn,
+                            op="trash",
+                            src=snap["rel_path"],
+                            dst=trash_rel,
+                            item_id=tid,
+                            batch_id=batch_id,
+                            commit=False,
+                            hydrate=False,
+                        )
+                        tr = db.record_trash_item(
+                            conn,
+                            batch_id=batch_id,
+                            op_id=op["id"],
+                            item_id=tid,
+                            root_id=snap["root_id"],
+                            orig_rel_path=snap["rel_path"],
+                            trash_rel_path=trash_rel,
+                            title=snap["title"],
+                            ext=snap["ext"],
+                            size=size,
+                            metadata=snap,
+                            commit=False,
+                            hydrate=False,
+                        )
+                        db.remove_item_from_catalog(conn, tid, prune_hints=False, commit=False)
+                        removed_ids.add(tid)
+                        done_cnt += 1
+                        if done_cnt % 10 == 0 or (time.monotonic() - last_flush) >= 0.2:
+                            if job_id:
+                                db.update_job_progress(conn, job_id, done=done_cnt, commit=False)
+                            conn.commit()
+                            last_flush = time.monotonic()
+
+                    trashed_rows.append(tr)
+                    trashed_item_ids_done.append(tid)
+                    ops.append(op)
+                    total_bytes += size
+                    group_trashed_snaps.append(snap)
+
+                if group_trashed_snaps:
+                    with db_lock:
+                        merge_rec = db.merge_duplicate_metadata(
+                            conn,
+                            batch_id=batch_id,
+                            keep_item_id=keep_id,
+                            source_snaps=group_trashed_snaps,
+                        )
+                    if merge_rec:
+                        merges.append(merge_rec)
+                    kept_ids.append(keep_id)
+
+            with db_lock:
+                if removed_ids:
+                    db._prune_reconcile_hints(conn, removed_ids)
+                conn.commit()
+                kept_items = db._fetch_by_ids(conn, kept_ids) if kept_ids else []
+
+            res = {
+                "batch_id": batch_id,
+                "batch_slug": batch_slug,
+                "kept_items": kept_items,
+                "merges": merges,
+                "trashed": trashed_rows,
+                "failed": failed,
+                "ops": ops,
+                "total_bytes": total_bytes,
+            }
+            if job_id:
+                ok_cnt = len(trashed_item_ids_done)
+                status = "partial" if ok_cnt > 0 and failed else ("failed" if ok_cnt == 0 and failed else "done")
+                err = f"{len(failed)} failed" if failed else ""
                 with db_lock:
-                    op = db.record_file_op(
+                    db.update_job_progress(
                         conn,
-                        op="trash",
-                        src=snap["rel_path"],
-                        dst=trash_rel,
-                        item_id=tid,
-                        batch_id=batch_id,
+                        job_id,
+                        done=done_cnt,
+                        status=status,
+                        error=err,
+                        result={
+                            "batch_id": batch_id,
+                            "count": ok_cnt,
+                            "total_bytes": total_bytes,
+                            "trashed_item_ids": trashed_item_ids_done,
+                            "failed": failed,
+                        },
+                        finished=True,
                     )
-                    tr = db.record_trash_item(
-                        conn,
-                        batch_id=batch_id,
-                        op_id=op["id"],
-                        item_id=tid,
-                        root_id=snap["root_id"],
-                        orig_rel_path=snap["rel_path"],
-                        trash_rel_path=trash_rel,
-                        title=snap["title"],
-                        ext=snap["ext"],
-                        size=size,
-                        metadata=snap,
-                    )
-                    db.remove_item_from_catalog(conn, tid)
-                trashed_rows.append(tr)
-                ops.append(op)
-                total_bytes += size
-                group_trashed_snaps.append(snap)
+            return res
 
-            if group_trashed_snaps:
-                with db_lock:
-                    merge_rec = db.merge_duplicate_metadata(
-                        conn,
-                        batch_id=batch_id,
-                        keep_item_id=keep_id,
-                        source_snaps=group_trashed_snaps,
-                    )
-                if merge_rec:
-                    merges.append(merge_rec)
-                kept_ids.append(keep_id)
+        if payload.async_job:
+            g_cnt = len(plan)
+            return _spawn_job(
+                kind="duplicates_resolve",
+                label=f"Resolving {g_cnt} duplicate {'group' if g_cnt == 1 else 'groups'} ({total_work} {'copy' if total_work == 1 else 'copies'})…",
+                batch_id=batch_id,
+                total=total_work,
+                item_ids=all_planned_ids,
+                worker_fn=_execute_resolve,
+            )
 
-        with db_lock:
-            kept_items = db._fetch_by_ids(conn, kept_ids) if kept_ids else []
-
-        return {
-            "batch_id": batch_id,
-            "batch_slug": batch_slug,
-            "kept_items": kept_items,
-            "merges": merges,
-            "trashed": trashed_rows,
-            "failed": failed,
-            "ops": ops,
-            "total_bytes": total_bytes,
-        }
+        return _execute_resolve(None)
 
     @app.get("/api/organize/suggestions")
     def organize_suggestions(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
