@@ -214,3 +214,12 @@ Native Windows/iOS clients, File Provider, font management, brush rendering, pri
   - `[write] trash_retention_days = 0` (default `0` = never auto-purge; `> 0` schedules daily retention purge)
   - `[junk] patterns = ["telegram", "all4designer", "IMPORTANT[", "WARNING [", "License["]`
 - **UI**: phone-first (`375px`) multi-select bar with long-press entry, `"N selected"` header (`Select all` with >200 cap warning, `Clear`, `Done`), bulk Tag/Group/Move/Favorite/Delete, single-item Trash in Inspector, delete confirm sheet + 10s Undo toast, Settings `Trash` & `Activity` tabs (confirm `"EMPTY"` to purge), and `Inbox → Cleanup` Junk Finder.
+
+## Duplicates Resolver, Trash Folder Protection & Remote Upload Guard (Schema v8)
+
+- **Schema v8** (`app/db.py`): adds `duplicate_merges` table (`batch_id`, `keep_item_id`, `source_item_ids_json`, `added_tags_json`, `added_groups_json`, `prev_favorite`, `new_favorite`, `reverted`) so duplicate resolution merges tags/groups/favorites onto the kept copy and `Undo` / Trash `Restore` reverses the merge automatically.
+- **Duplicates endpoints (`app/duplicates.py`, `app/main.py`)**:
+  - `GET /api/duplicates`: groups present items by identical SHA-256 (excluding `_Stash_Trash`), sorts biggest wasted space first (zero-byte & tiny license/readme files sorted last), and highlights a non-mutating **Suggested keep** (favorite → metadata/review richness → `01_Assets`/`00_Active` over loose/root/downloads → oldest).
+  - `POST /api/duplicates/resolve`: moves chosen redundant copies to recoverable Trash under one `batch_id` (supporting both single-group and bulk "Resolve all with suggested keep") and merges tags, groups, and favorites onto the kept copy.
+- **Protected folder trash (`app/writer.py`, `FolderPicker.tsx`, `GroupsView.tsx`)**: refuses Design root, `00_Active`, `01_Assets`, immediate `00_Active/*` & `01_Assets/*` type folders, `_Zip_Backups`, `_Software_Installers`, and `_Stash_Trash` both server-side (`403`) and in the UI; folders over 100 files require typing the folder name to confirm.
+- **Cloudflare 100 MB upload guard (`UploadView.tsx`, `uploadHelpers.ts`, `api.ts`)**: warns before upload when a selected file exceeds 95 MB (noting it fails over `stash.punkandrally.com` and works via home Wi-Fi LAN), uploads multi-file batches strictly one file per request, and translates HTTP `413` / connection drops into a clear LAN-retry message.
